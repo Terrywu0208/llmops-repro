@@ -4,9 +4,13 @@ Phase-3 serving design (supersedes the phase-1/2 batch dispatcher):
 
 - Ingestion stays decoupled by Kafka topic ``inference.requests`` and a
   bounded in-memory queue (256). Offsets are committed MANUALLY only
-  after a message is safely in the queue -> at-least-once delivery;
-  duplicate suppression is by request_id primary key in sqlite
-  (INSERT OR REPLACE), so redelivery is harmless.
+  after the request's result row is persisted (issue #7: the original
+  design committed at enqueue time, so a crash between enqueue and
+  processing lost accepted requests while claiming at-least-once).
+  The pump thread owns the KafkaConsumer and commits per-partition
+  contiguous watermarks fed by an OffsetTracker; duplicate suppression
+  is by request_id primary key in sqlite (INSERT OR REPLACE), so the
+  redeliveries this creates are harmless.
 - Requests are dispatched INDIVIDUALLY to Ray actors running vLLM's
   AsyncLLM engine. vLLM's own iteration-level continuous batching then
   schedules concurrent requests: a short request no longer waits for a
@@ -60,6 +64,7 @@ from typing import Any, Optional
 
 import ray
 from kafka import KafkaConsumer, KafkaProducer
+from kafka.structs import OffsetAndMetadata, TopicPartition
 
 # --------------------------------------------------------------------------
 # Paths / config
@@ -589,11 +594,64 @@ def write_result(row: dict) -> None:
 # --------------------------------------------------------------------------
 # Consumer service
 # --------------------------------------------------------------------------
+class OffsetTracker:
+    """Per-partition completion tracking for commit-after-persist
+    (issue #7).
+
+    The pump registers every consumed offset; the dispatcher marks an
+    offset done only when the request's result row has been persisted
+    (a terminal state — retries do not count). The pump commits, per
+    partition, watermark + 1, where the watermark is the highest
+    offset such that it and every lower offset are done. Out-of-order
+    completion across concurrent actors is expected and handled by
+    keeping the done set until the watermark passes an offset.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._done: dict = {}        # tp -> set[int] of completed offsets
+        self._watermark: dict = {}   # tp -> highest contiguous done offset
+        self._committed_next: dict = {}  # tp -> next offset last committed
+
+    def register(self, tp: TopicPartition, offset: int) -> None:
+        with self._lock:
+            if tp not in self._watermark:
+                self._watermark[tp] = offset - 1
+                self._committed_next[tp] = offset
+                self._done[tp] = set()
+
+    def mark_done(self, tp: TopicPartition, offset: int) -> None:
+        with self._lock:
+            if tp not in self._done:
+                return
+            self._done[tp].add(offset)
+            watermark = self._watermark[tp]
+            while watermark + 1 in self._done[tp]:
+                watermark += 1
+                self._done[tp].discard(watermark)
+            self._watermark[tp] = watermark
+
+    def committable(self) -> dict:
+        """tp -> next offset to commit, only where the watermark moved."""
+        with self._lock:
+            out = {}
+            for tp, watermark in self._watermark.items():
+                nxt = watermark + 1
+                if nxt > self._committed_next[tp]:
+                    out[tp] = nxt
+            return out
+
+    def mark_committed(self, tp: TopicPartition, next_offset: int) -> None:
+        with self._lock:
+            self._committed_next[tp] = next_offset
+
+
 class InferenceService:
     def __init__(self) -> None:
         self.work_queue: "queue.Queue[dict]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
         self.stop_event = threading.Event()
         self.producer: Optional[KafkaProducer] = None
+        self.offset_tracker = OffsetTracker()
 
     # -- ingestion: Kafka -> bounded queue, manual offset commit --------
     def kafka_pump(self) -> None:
@@ -612,11 +670,18 @@ class InferenceService:
                     for message in messages:
                         if self.stop_event.is_set():
                             break
+                        tp = TopicPartition(message.topic, message.partition)
+                        self.offset_tracker.register(tp, message.offset)
                         item = message.value
                         if not isinstance(item, dict) or "request_id" not in item:
-                            consumer.commit()
+                            # Malformed: nothing to process, so it is
+                            # complete by definition (as before, it is
+                            # skipped — now via the tracker).
+                            self.offset_tracker.mark_done(tp, message.offset)
                             continue
                         item.setdefault("enqueued_at", time.time())
+                        item["_kafka_tp"] = tp
+                        item["_kafka_offset"] = message.offset
                         headers = {}
                         for key, value in (message.headers or []):
                             try:
@@ -625,17 +690,27 @@ class InferenceService:
                                 pass
                         if headers:
                             item["_trace_headers"] = headers
-                        # Backpressure: block until queued; commit ONLY
-                        # after the message is safely in the queue
-                        # (at-least-once; redelivery is idempotent).
+                        # Backpressure: block until queued. NO commit
+                        # here (issue #7): the offset is committed by
+                        # the commit pass below once the dispatcher has
+                        # persisted this request's result.
                         while not self.stop_event.is_set():
                             try:
                                 self.work_queue.put(item, timeout=5.0)
                                 break
                             except queue.Full:
                                 continue
-                        consumer.commit()
                         QUEUE_DEPTH.set(self.work_queue.qsize())
+                # Commit pass: this thread owns the KafkaConsumer, so
+                # all commits happen here, driven by the tracker's
+                # per-partition contiguous watermarks.
+                for tp, next_offset in self.offset_tracker.committable().items():
+                    try:
+                        consumer.commit(
+                            {tp: OffsetAndMetadata(next_offset, None)})
+                        self.offset_tracker.mark_committed(tp, next_offset)
+                    except Exception:  # noqa: BLE001 - retry next pass
+                        pass
         finally:
             consumer.close()
 
@@ -763,6 +838,14 @@ class InferenceService:
         }
         write_result(row)
         self._publish_result(row)
+        # Issue #7: the result is now persisted, so this request's
+        # Kafka offset may be committed (the pump's commit pass picks
+        # it up via the tracker). Retried requests never reach this
+        # point — only terminal rows mark completion.
+        kafka_tp = item.get("_kafka_tp")
+        kafka_offset = item.get("_kafka_offset")
+        if kafka_tp is not None and kafka_offset is not None:
+            self.offset_tracker.mark_done(kafka_tp, int(kafka_offset))
         try:
             span.end()
         except Exception:  # noqa: BLE001
