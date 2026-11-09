@@ -1,0 +1,34 @@
+# --- runtime state & data (never versioned) ---
+.venv/
+data/
+logs/
+tmp/
+downloads/
+models/
+__pycache__/
+*.pyc
+
+# --- vendored binaries fetched at setup time (see infra/README notes) ---
+infra/grafana/
+infra/jaeger/
+infra/jre/
+infra/kafka/
+infra/kafka38/
+infra/llama.cpp/
+infra/prometheus/
+infra/ipv6_shim.so
+
+# --- binary evidence (screenshots live in the Google Doc report) ---
+evidence/*.png
+evidence/*.html
+
+# --- secrets: none may ever enter this repo ---
+.env
+*.env
+*credential*
+*secret*
+*.pem
+*.key
+
+# --- sqlite evidence snapshots (binary) ---
+evidence/*.db

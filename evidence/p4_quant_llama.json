@@ -1,0 +1,68 @@
+[
+  {
+    "engine": "llama.cpp (GGUF F16, greedy)",
+    "load_s": 1.05,
+    "size_mb": 270.9,
+    "total_tokens": 354,
+    "tokens_per_s": 47.71,
+    "latency_p50_s": 0.906,
+    "outputs": [
+      "The capital of France is Paris.",
+      "A queue is a data structure that follows the First-In-First-Out (FIFO) principle, where the first element added to the queue is the first one to be removed.",
+      "One tip for staying healthy while working at a desk is to maintain a healthy lifestyle by getting enough sleep, exercising regularly, and eating a balanced diet. Regular physical activity, such as walking, jogging, or yoga, can help reduce stress and improve overall well-being. Additionally, staying hydrated by drinking plenty of water throughout",
+      "A database index is a data structure that helps speed up data retrieval by allowing the database to quickly locate specific data points. It's a way to store frequently accessed data in a way that makes it more efficient, reducing the time it takes to retrieve data from the database.",
+      "The sky is blue because the sun's rays, which are composed of a mixture of blue and violet light, are scattered by the Earth's atmosphere, making the sky appear blue.",
+      "Here are three primary colors and one fact about each:\n\n1. Primary Color: Red, Blue, and Yellow are the three primary colors. They are the three colors that make up the color red.\n\nFact: Red is the most common primary color and is used in many everyday objects, such as the sky",
+      "A virus and a bacterium are both microorganisms that can cause disease, but they differ in their structure, function, and the way they interact with their host.\n\nA virus is a non-living, infectious particle that is composed of genetic material (DNA or RNA) enclosed in a protective coat called a capsule.",
+      "A bicycle stays upright by using the pedals to create a smooth, even ride, allowing the rider to maintain balance and control."
+    ],
+    "agreement_vs_f16": {
+      "exact_matches_of_8": 8,
+      "mean_word_overlap": 1.0
+    }
+  },
+  {
+    "engine": "llama.cpp (GGUF Q8_0, greedy)",
+    "load_s": 0.49,
+    "size_mb": 144.8,
+    "total_tokens": 363,
+    "tokens_per_s": 48.78,
+    "latency_p50_s": 0.918,
+    "outputs": [
+      "The capital of France is Paris.",
+      "A queue is a data structure that follows the First-In-First-Out (FIFO) principle, where the first element added to the queue is the first one to be removed.",
+      "One tip for staying healthy while working at a desk is to maintain a healthy lifestyle by getting enough sleep, exercising regularly, and eating a balanced diet. Regular physical activity, such as walking, jogging, or yoga, can help reduce stress and improve overall well-being. Additionally, staying hydrated by drinking plenty of water throughout",
+      "A database index is a data structure that helps speed up data retrieval by allowing the database to quickly locate specific data points. It's a way to store frequently accessed data in a way that makes it more efficient, reducing the time it takes to retrieve data from the database.",
+      "The sky is blue because the sun's rays are scattered by air molecules, causing the light to be dispersed into a wide range of colors. The blue light is scattered in all directions, resulting in the blue color we see.",
+      "Here are three primary colors and one fact about each:\n\n1. Primary Color: Red, Blue, Yellow, Green, Purple, and Orange are the three primary colors. They are the three primary colors of the color wheel.\n\nFact: The primary colors are the three primary colors of the color wheel. They",
+      "A virus and a bacterium are both microorganisms that can cause disease, but they have distinct differences in terms of their structure, function, and the type of damage they cause.\n\nA virus is a non-living, infectious particle that is composed of genetic material (DNA or RNA) enclosed in a protective coat called a",
+      "A bicycle stays upright by using the pedals to create a smooth, even ride, allowing the rider to maintain balance and control."
+    ],
+    "agreement_vs_f16": {
+      "exact_matches_of_8": 5,
+      "mean_word_overlap": 0.807
+    }
+  },
+  {
+    "engine": "llama.cpp (GGUF Q4_K_M, greedy)",
+    "load_s": 0.5,
+    "size_mb": 105.5,
+    "total_tokens": 322,
+    "tokens_per_s": 45.38,
+    "latency_p50_s": 0.878,
+    "outputs": [
+      "The capital of France is Paris, a city steeped in history and culture.",
+      "A queue is a data structure that follows the Last-In-First-Out (LIFO) principle, where the first element added to the queue is the first one to be removed.",
+      "Stay hydrated by drinking plenty of water throughout the day.",
+      "A database index is a data structure that helps to organize and retrieve data from a database in a more efficient and efficient manner. It acts as a bridge between the data and the database, allowing the database to retrieve data more quickly and efficiently. By indexing, the database can quickly locate specific data points, reducing the time spent",
+      "The sky is blue because the sun's rays hit the Earth's atmosphere at different angles, causing the blue light to scatter in all directions, resulting in the blue color.",
+      "Here are three primary colors and one fact about each:\n\n1. Primary Colors:\n\n- Red: The primary color is red, which is a combination of three primary colors: red, yellow, and blue.\n- Blue: The primary color is blue, which is a combination of three secondary colors: blue",
+      "A virus and a bacterium are two distinct types of microorganisms that are often confused with each other due to their similar appearance and behavior. However, there is a key difference between them.\n\nA virus is a non-living, infectious particle that is not capable of reproducing on its own. It is a tiny, single",
+      "A bicycle stays upright by using the pedals to push the pedals forward, which creates a force that counteracts the weight of the rider's body."
+    ],
+    "agreement_vs_f16": {
+      "exact_matches_of_8": 0,
+      "mean_word_overlap": 0.342
+    }
+  }
+]

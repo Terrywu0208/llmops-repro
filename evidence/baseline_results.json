@@ -1,0 +1,29 @@
+[
+  {
+    "engine": "transformers (fp32, greedy)",
+    "load_s": 1.39,
+    "prompts": 8,
+    "total_tokens": 359,
+    "wall_s": 65.69,
+    "tokens_per_s": 5.47,
+    "latency_p50_s": 8.696
+  },
+  {
+    "engine": "vLLM 0.33 CPU (fp32, offline, batch=1)",
+    "load_s": 66.24,
+    "prompts": 8,
+    "total_tokens": 359,
+    "wall_s": 40.34,
+    "tokens_per_s": 8.9,
+    "latency_p50_s": 5.059
+  },
+  {
+    "engine": "llama.cpp (GGUF F16, greedy)",
+    "load_s": 0.77,
+    "prompts": 8,
+    "total_tokens": 354,
+    "wall_s": 8.13,
+    "tokens_per_s": 43.53,
+    "latency_p50_s": 1.053
+  }
+]

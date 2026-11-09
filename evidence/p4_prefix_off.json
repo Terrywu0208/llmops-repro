@@ -1,0 +1,7 @@
+{
+  "n": 16,
+  "wall_s": 86.64,
+  "ttft_ms_median": 1426.0,
+  "gen_ms_median": 5550.5,
+  "queue_ms_median": 44.3
+}

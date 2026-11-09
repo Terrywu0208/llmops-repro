@@ -1,0 +1,772 @@
+"""Kafka consumer + Ray/vLLM inference pool for the local LLMOps reproduction.
+
+Pipeline position: sits between the Kafka topic ``inference.requests``
+(written by app/gateway.py) and the Ray actor pool. Design, first
+principles:
+
+- Ingestion is decoupled from inference by a bounded in-memory queue
+  (maxsize 256): bursts are absorbed, memory can never grow without bound
+  (this is the CPU-scale analogue of the resume's OOM prevention).
+- A dispatcher thread performs continuous in-memory batching: it collects
+  queued requests for up to a 50 ms window or until 8 requests are ready,
+  then dispatches the batch to one Ray actor (round-robin over the pool).
+- Each InferenceActor lazily loads a real vLLM engine on CPU
+  (enforce_eager=True, dtype="float32"); context length / KV budget are
+  derived from the active model's own config (tiny GPT-2: 128 tokens;
+  SmolLM2-135M-Instruct: 512). If the model's tokenizer ships a chat
+  template, prompts are wrapped in it inside the actor, so the gateway
+  stays model-agnostic.
+- Results are written to sqlite data/results.db (read by the gateway's
+  GET /result/{id}) and published to Kafka topic ``inference.results``.
+
+Pool management (used by the autoscaler):
+- scale_pool(n) creates/removes actors, target range 1..3.
+- The autoscaler process writes the desired count to
+  data/desired_replicas.txt; a watcher thread polls that file and calls
+  scale_pool. Start state: 1 actor.
+- Model path comes from data/active_model.txt (default models/tiny-gpt2).
+  When data/reload_model.flag appears, the path is re-read and the whole
+  pool is rebuilt on the new model, then the flag is removed (this is how
+  the retraining worker hot-swaps model versions).
+
+Metrics on :8002 (prometheus_client): inference_queue_depth gauge,
+inference_batch_size histogram, inference_latency histogram,
+inference_actors gauge, cpu_percent / memory_percent gauges (psutil
+hardware telemetry — the honest CPU-scale substitute for GPU telemetry),
+and inference_drift_score gauge fed by data/drift_score.json (Evidently).
+
+OpenTelemetry spans wrap dispatch + generate when app.otel_setup is
+importable; everything telemetry-related is try/except so it can never
+crash inference.
+
+Run:  python app/consumer.py
+Env:  KAFKA_BOOTSTRAP (localhost:9092), CONSUMER_METRICS_PORT (8002).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import ray
+from kafka import KafkaConsumer, KafkaProducer
+
+# --------------------------------------------------------------------------
+# Paths / config (resolved relative to the project root, from __file__)
+# --------------------------------------------------------------------------
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+DATA_DIR = PROJECT_ROOT / "data"
+RESULTS_DB = DATA_DIR / "results.db"
+ACTIVE_MODEL_FILE = DATA_DIR / "active_model.txt"
+RELOAD_FLAG_FILE = DATA_DIR / "reload_model.flag"
+DESIRED_REPLICAS_FILE = DATA_DIR / "desired_replicas.txt"
+DRIFT_SCORE_FILE = DATA_DIR / "drift_score.json"
+DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "tiny-gpt2"
+
+KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "[::1]:19092")
+REQUESTS_TOPIC = os.environ.get("KAFKA_REQUESTS_TOPIC", "inference.requests")
+RESULTS_TOPIC = os.environ.get("KAFKA_RESULTS_TOPIC", "inference.results")
+CONSUMER_GROUP = os.environ.get("KAFKA_CONSUMER_GROUP", "llmops-inference")
+METRICS_PORT = int(os.environ.get("CONSUMER_METRICS_PORT", "8002"))
+
+QUEUE_MAXSIZE = 256          # bounded queue: back-pressure instead of OOM
+BATCH_MAX = 8                # max requests per batch
+BATCH_WINDOW_S = 0.050       # 50 ms continuous-batching window
+MIN_ACTORS = 1
+MAX_ACTORS = 2
+FILE_WATCH_INTERVAL_S = 1.0  # desired-replicas / reload-flag polling
+
+RESULTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS results (
+    request_id    TEXT PRIMARY KEY,
+    status        TEXT,
+    output        TEXT,
+    latency_ms    REAL,
+    batch_size    INTEGER,
+    model_version TEXT,
+    created_at    REAL
+)
+"""
+
+FEATURES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS features (
+    request_id TEXT PRIMARY KEY,
+    prompt_len INTEGER,
+    output_len INTEGER,
+    latency_ms REAL,
+    cpu_pct    REAL,
+    ts         REAL,
+    queue_wait_ms REAL,
+    gen_ms        REAL,
+    output_tokens INTEGER
+)
+"""
+
+# Columns added in phase 2 (perf split); applied to pre-existing DBs.
+FEATURES_MIGRATIONS = (
+    "ALTER TABLE features ADD COLUMN queue_wait_ms REAL",
+    "ALTER TABLE features ADD COLUMN gen_ms REAL",
+    "ALTER TABLE features ADD COLUMN output_tokens INTEGER",
+)
+
+# --------------------------------------------------------------------------
+# OpenTelemetry (optional, best-effort)
+# --------------------------------------------------------------------------
+_tracer = None
+try:  # pragma: no cover - depends on sibling module being present
+    try:
+        from app.otel_setup import setup_telemetry
+    except Exception:  # noqa: BLE001
+        from otel_setup import setup_telemetry  # type: ignore[no-redef]
+    setup_telemetry("consumer")
+    from opentelemetry import trace
+
+    _tracer = trace.get_tracer("llmops.consumer")
+except Exception:  # noqa: BLE001
+    _tracer = None
+
+
+class _NullSpan:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+    def set_attribute(self, *_a: Any, **_k: Any) -> None:
+        pass
+
+
+def _span(name: str):
+    if _tracer is None:
+        return _NullSpan()
+    try:
+        return _tracer.start_as_current_span(name)
+    except Exception:  # noqa: BLE001
+        return _NullSpan()
+
+
+# --------------------------------------------------------------------------
+# Prometheus metrics (:8002)
+# --------------------------------------------------------------------------
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
+
+QUEUE_DEPTH = Gauge("inference_queue_depth", "Requests waiting in the in-memory queue")
+BATCH_SIZE = Histogram(
+    "inference_batch_size",
+    "Number of requests per dispatched batch",
+    buckets=(1, 2, 3, 4, 5, 6, 7, 8),
+)
+INFERENCE_LATENCY = Histogram(
+    "inference_latency",
+    "End-to-end seconds per request (enqueue -> result written)",
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+ACTORS = Gauge("inference_actors", "Number of live Ray inference actors")
+INFLIGHT = Gauge(
+    "inference_inflight",
+    "Requests dispatched to actors but not yet finished",
+)
+CPU_PERCENT = Gauge("cpu_percent", "Host CPU utilisation percent (psutil)")
+MEMORY_PERCENT = Gauge("memory_percent", "Host memory utilisation percent (psutil)")
+DRIFT_SCORE = Gauge("inference_drift_score", "Latest Evidently drift score (0..1)")
+# Phase 2: inference performance split — where does request time go?
+QUEUE_WAIT = Histogram(
+    "inference_queue_wait",
+    "Seconds a request waited in the in-memory queue before dispatch",
+    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+GENERATION_TIME = Histogram(
+    "inference_generation_time",
+    "Seconds the vLLM engine spent generating the request's batch",
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
+)
+OUTPUT_TOKENS = Counter(
+    "inference_output_tokens_total",
+    "Total generated output tokens (rate() = system tokens/sec)",
+)
+TOKENS_PER_SECOND = Histogram(
+    "inference_tokens_per_second",
+    "Per-request effective generation throughput (output tokens / batch generation seconds)",
+    buckets=(1, 2, 5, 10, 20, 40, 80, 160, 320),
+)
+
+# --------------------------------------------------------------------------
+# Ray inference actor
+# --------------------------------------------------------------------------
+
+
+@ray.remote
+class InferenceActor:
+    """One vLLM CPU engine. The engine is loaded lazily on first use so
+    actor creation (and pool scaling) stays cheap."""
+
+    def __init__(self, model_path: str) -> None:
+        self._model_path = model_path
+        self._llm = None  # vllm.LLM, lazily constructed
+        self._tokenizer = None  # transformers tokenizer (chat template)
+
+    def _model_limits(self) -> tuple[int, int]:
+        """(max_model_len, kv_cache_bytes) derived from the model's own
+        config.json: never ask vLLM for more context than the model has
+        positions for; cap at 512 tokens / 256MB KV on this small box."""
+        max_len = 512
+        try:
+            cfg = json.loads(
+                (Path(self._model_path) / "config.json").read_text(encoding="utf-8")
+            )
+            positions = (
+                cfg.get("n_positions")
+                or cfg.get("max_position_embeddings")
+                or cfg.get("max_seq_len")
+            )
+            if positions:
+                max_len = min(512, int(positions))
+        except Exception:  # noqa: BLE001 - defaults are safe
+            pass
+        return max_len, 268435456
+
+    def _ensure_engine(self) -> None:
+        if self._llm is None:
+            # vLLM >= 0.33: no `device=` kwarg; the CPU platform is
+            # selected via VLLM_TARGET_DEVICE=cpu.
+            os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
+            from vllm import LLM
+
+            max_len, kv_bytes = self._model_limits()
+            # Retry: vLLM 0.33's EngineCore handshake waits only 10s
+            # for the front-end READY message before asserting on the
+            # (absent) DP-coordinator address; on this shared, loaded
+            # box startup can exceed that window and the first attempt
+            # fails spuriously. Retrying on a quieter moment succeeds.
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    self._llm = LLM(
+                        model=self._model_path,
+                        enforce_eager=True,
+                        max_model_len=max_len,
+                        max_num_seqs=4,
+                        dtype="float32",
+                        # Bounded KV cache: on this shared 8GB box the
+                        # default (reserve ~80% of RAM) cannot be
+                        # satisfied; an explicit budget prevents OOM.
+                        kv_cache_memory_bytes=kv_bytes,
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001 - retry startup
+                    last_exc = exc
+                    print(
+                        f"[actor] engine start attempt {attempt + 1} failed: "
+                        f"{type(exc).__name__}; retrying",
+                        flush=True,
+                    )
+                    time.sleep(5)
+            else:
+                raise RuntimeError(f"engine failed to start: {last_exc}")
+            # Tokenizer for chat-template wrapping (instruct models).
+            try:
+                from transformers import AutoTokenizer
+
+                self._tokenizer = AutoTokenizer.from_pretrained(self._model_path)
+            except Exception:  # noqa: BLE001 - raw prompts still work
+                self._tokenizer = None
+
+    def model_path(self) -> str:
+        return self._model_path
+
+    def _format_prompts(self, prompts: list[str]) -> list[str]:
+        """Wrap prompts in the model's chat template when it has one
+        (instruct models); base models get the raw prompt unchanged."""
+        tok = self._tokenizer
+        if tok is None or not getattr(tok, "chat_template", None):
+            return prompts
+        formatted = []
+        for prompt in prompts:
+            try:
+                formatted.append(
+                    tok.apply_chat_template(
+                        [{"role": "user", "content": prompt}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                formatted.append(prompt)
+        return formatted
+
+    def generate_batch(self, prompts: list[str]) -> list[dict]:
+        """Generate for a whole batch in one vLLM call (vLLM's own
+        scheduler applies PagedAttention / continuous batching inside).
+        Returns one dict per prompt: text, output_tokens, and the batch
+        generation wall time (shared by the batch) for perf monitoring."""
+        self._ensure_engine()
+        from vllm import SamplingParams
+
+        params = SamplingParams(max_tokens=64, temperature=0.0)
+        started = time.perf_counter()
+        outputs = self._llm.generate(self._format_prompts(prompts), params)
+        gen_s = time.perf_counter() - started
+        results = []
+        for out in outputs:
+            first = out.outputs[0] if out.outputs else None
+            results.append(
+                {
+                    "text": first.text if first else "",
+                    "output_tokens": len(first.token_ids) if first else 0,
+                    "gen_seconds": gen_s,
+                }
+            )
+        return results
+
+
+# --------------------------------------------------------------------------
+# Pool management
+# --------------------------------------------------------------------------
+_pool_lock = threading.Lock()
+_pool: list = []            # list of InferenceActor handles
+_pool_model_path = ""       # model path the current pool was built with
+_rr_index = 0               # round-robin cursor
+
+
+def current_model_path() -> str:
+    """Model path from data/active_model.txt, default models/tiny-gpt2.
+    Relative entries in the file are resolved against the project root."""
+    try:
+        text = ACTIVE_MODEL_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    if not text:
+        return str(DEFAULT_MODEL_PATH)
+    path = Path(text)
+    return str(path if path.is_absolute() else PROJECT_ROOT / path)
+
+
+def model_version_of(model_path: str) -> str:
+    return Path(model_path).name or "unknown"
+
+
+def scale_pool(n: int) -> int:
+    """Grow/shrink the actor pool to n (clamped to 1..3). Returns the
+    resulting pool size. New actors use the current model path."""
+    global _pool_model_path
+    n = max(MIN_ACTORS, min(MAX_ACTORS, int(n)))
+    model_path = current_model_path()
+    with _pool_lock:
+        if not _pool:
+            _pool_model_path = model_path
+        while len(_pool) < n:
+            _pool.append(InferenceActor.remote(_pool_model_path))
+        while len(_pool) > n:
+            actor = _pool.pop()
+            try:
+                ray.kill(actor)
+            except Exception:  # noqa: BLE001
+                pass
+        ACTORS.set(len(_pool))
+        return len(_pool)
+
+
+def rebuild_pool() -> int:
+    """Recreate every actor on the (new) current model path, keeping the
+    current pool size. Used after a model reload."""
+    global _pool, _pool_model_path
+    with _pool_lock:
+        size = max(MIN_ACTORS, len(_pool))
+        old, _pool = _pool, []
+        _pool_model_path = current_model_path()
+        for actor in old:
+            try:
+                ray.kill(actor)
+            except Exception:  # noqa: BLE001
+                pass
+        for _ in range(size):
+            _pool.append(InferenceActor.remote(_pool_model_path))
+        ACTORS.set(len(_pool))
+        return len(_pool)
+
+
+def pick_actor():
+    """Round-robin actor selection."""
+    global _rr_index
+    with _pool_lock:
+        if not _pool:
+            return None
+        actor = _pool[_rr_index % len(_pool)]
+        _rr_index += 1
+        return actor
+
+
+def replace_actor(dead) -> None:
+    """Replace an actor whose vLLM engine died (EngineDeadError /
+    ActorDiedError): kill it and create a fresh actor on the pool's
+    model path so later batches don't keep hitting the dead engine."""
+    with _pool_lock:
+        if dead not in _pool:
+            return
+        _pool[_pool.index(dead)] = InferenceActor.remote(_pool_model_path)
+        ACTORS.set(len(_pool))
+    try:
+        ray.kill(dead)
+    except Exception:  # noqa: BLE001
+        pass
+    print("[consumer] replaced dead-engine actor", flush=True)
+
+
+# --------------------------------------------------------------------------
+# Result persistence
+# --------------------------------------------------------------------------
+_db_lock = threading.Lock()
+
+
+def write_result(row: dict) -> None:
+    with _db_lock:
+        conn = sqlite3.connect(str(RESULTS_DB), timeout=10.0)
+        try:
+            conn.execute(RESULTS_SCHEMA)
+            conn.execute(
+                "INSERT OR REPLACE INTO results (request_id, status, output,"
+                " latency_ms, batch_size, model_version, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["request_id"],
+                    row["status"],
+                    row["output"],
+                    row["latency_ms"],
+                    row["batch_size"],
+                    row["model_version"],
+                    row["created_at"],
+                ),
+            )
+            if "prompt_len" in row:
+                conn.execute(FEATURES_SCHEMA)
+                for migration in FEATURES_MIGRATIONS:
+                    try:
+                        conn.execute(migration)
+                    except sqlite3.OperationalError:
+                        pass  # column already present
+                conn.execute(
+                    "INSERT OR REPLACE INTO features (request_id, prompt_len,"
+                    " output_len, latency_ms, cpu_pct, ts, queue_wait_ms,"
+                    " gen_ms, output_tokens)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        row["request_id"],
+                        row.get("prompt_len", 0),
+                        row.get("output_len", 0),
+                        row["latency_ms"],
+                        row.get("cpu_pct", 0.0),
+                        row["created_at"],
+                        row.get("queue_wait_ms"),
+                        row.get("gen_ms"),
+                        row.get("output_tokens"),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+# --------------------------------------------------------------------------
+# Consumer service
+# --------------------------------------------------------------------------
+class InferenceService:
+    def __init__(self) -> None:
+        self.work_queue: "queue.Queue[dict]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        self.stop_event = threading.Event()
+        self.producer: Optional[KafkaProducer] = None
+
+    # -- ingestion: Kafka -> bounded in-memory queue ----------------------
+    def kafka_pump(self) -> None:
+        consumer = KafkaConsumer(
+            REQUESTS_TOPIC,
+            bootstrap_servers=KAFKA_BOOTSTRAP,
+            group_id=CONSUMER_GROUP,
+            value_deserializer=lambda b: json.loads(b.decode("utf-8")),
+            auto_offset_reset="latest",
+            enable_auto_commit=True,
+        )
+        try:
+            for message in consumer:
+                if self.stop_event.is_set():
+                    break
+                item = message.value
+                if not isinstance(item, dict) or "request_id" not in item:
+                    continue
+                item.setdefault("enqueued_at", time.time())
+                # Bounded queue: block briefly, then drop-with-error rather
+                # than growing memory without limit.
+                try:
+                    self.work_queue.put(item, timeout=5.0)
+                except queue.Full:
+                    write_result({
+                        "request_id": item["request_id"],
+                        "status": "error:queue_full",
+                        "output": "",
+                        "latency_ms": 0.0,
+                        "batch_size": 0,
+                        "model_version": model_version_of(current_model_path()),
+                        "created_at": time.time(),
+                    })
+                QUEUE_DEPTH.set(self.work_queue.qsize())
+        finally:
+            consumer.close()
+
+    # -- dispatch: continuous in-memory batching -> Ray actor -------------
+    def _collect_batch(self) -> list[dict]:
+        try:
+            first = self.work_queue.get(timeout=0.2)
+        except queue.Empty:
+            return []
+        batch = [first]
+        deadline = time.perf_counter() + BATCH_WINDOW_S
+        while len(batch) < BATCH_MAX:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            try:
+                batch.append(self.work_queue.get(timeout=remaining))
+            except queue.Empty:
+                break
+        QUEUE_DEPTH.set(self.work_queue.qsize())
+        return batch
+
+    def dispatcher(self) -> None:
+        while not self.stop_event.is_set():
+            batch = self._collect_batch()
+            if not batch:
+                continue
+            actor = pick_actor()
+            if actor is None:
+                # No actors yet: requeue and retry shortly.
+                for item in batch:
+                    try:
+                        self.work_queue.put_nowait(item)
+                    except queue.Full:
+                        pass
+                time.sleep(0.1)
+                continue
+            prompts = [str(item.get("prompt", "")) for item in batch]
+            BATCH_SIZE.observe(len(batch))
+            INFLIGHT.inc(len(batch))
+            dispatch_at = time.time()
+            model_path = current_model_path()
+            version = model_version_of(model_path)
+            with _span("inference.dispatch") as span:
+                span.set_attribute("batch_size", len(batch))
+                span.set_attribute("model_version", version)
+                try:
+                    with _span("inference.generate"):
+                        outputs = ray.get(actor.generate_batch.remote(prompts))
+                    status = "completed"
+                except Exception as exc:  # noqa: BLE001 - record, don't die
+                    outputs = [
+                        {"text": "", "output_tokens": 0, "gen_seconds": 0.0}
+                    ] * len(batch)
+                    status = f"error:{type(exc).__name__}"
+                    _sig = type(exc).__name__ + " " + str(exc)
+                    if (
+                        "EngineDead" in _sig
+                        or "ActorDied" in _sig
+                        or "OutOfMemoryError" in _sig
+                    ):
+                        replace_actor(actor)
+            now = time.time()
+            try:
+                import psutil as _psutil
+
+                _cpu_pct = float(_psutil.cpu_percent(interval=None))
+            except Exception:  # noqa: BLE001
+                _cpu_pct = 0.0
+            for item, out in zip(batch, outputs):
+                output = out.get("text", "") if isinstance(out, dict) else str(out)
+                n_tokens = int(out.get("output_tokens", 0)) if isinstance(out, dict) else 0
+                gen_s = float(out.get("gen_seconds", 0.0)) if isinstance(out, dict) else 0.0
+                enqueued_at = float(item.get("enqueued_at", now))
+                latency_s = now - enqueued_at
+                queue_wait_s = max(0.0, dispatch_at - enqueued_at)
+                INFERENCE_LATENCY.observe(latency_s)
+                QUEUE_WAIT.observe(queue_wait_s)
+                if gen_s > 0:
+                    GENERATION_TIME.observe(gen_s)
+                if n_tokens > 0:
+                    OUTPUT_TOKENS.inc(n_tokens)
+                    if gen_s > 0:
+                        TOKENS_PER_SECOND.observe(n_tokens / gen_s)
+                row = {
+                    "request_id": item["request_id"],
+                    "status": status,
+                    "output": output,
+                    "latency_ms": round(latency_s * 1000.0, 3),
+                    "batch_size": len(batch),
+                    "model_version": version,
+                    "created_at": now,
+                    "prompt_len": len(str(item.get("prompt", ""))),
+                    "output_len": len(output or ""),
+                    "cpu_pct": _cpu_pct,
+                    "queue_wait_ms": round(queue_wait_s * 1000.0, 3),
+                    "gen_ms": round(gen_s * 1000.0, 3),
+                    "output_tokens": n_tokens,
+                }
+                write_result(row)
+                self._publish_result(row)
+            for _ in batch:
+                self.work_queue.task_done()
+            INFLIGHT.dec(len(batch))
+
+    def _publish_result(self, row: dict) -> None:
+        if self.producer is None:
+            return
+        try:
+            self.producer.send(RESULTS_TOPIC, row)
+        except Exception:  # noqa: BLE001 - sqlite copy is the source of truth
+            pass
+
+    # -- file watchers: autoscaler desired replicas + model reload --------
+    def file_watcher(self) -> None:
+        last_desired: Optional[int] = None
+        while not self.stop_event.is_set():
+            # Desired replica count written by app/autoscaler.py.
+            try:
+                desired = int(DESIRED_REPLICAS_FILE.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                desired = None
+            if desired is not None and desired != last_desired:
+                last_desired = desired
+                size = scale_pool(desired)
+                print(f"[consumer] pool scaled to {size} actor(s)", flush=True)
+            # Model reload flag written by app/retrain_worker.py.
+            if RELOAD_FLAG_FILE.exists():
+                size = rebuild_pool()
+                try:
+                    RELOAD_FLAG_FILE.unlink()
+                except OSError:
+                    pass
+                print(
+                    f"[consumer] model reloaded: {current_model_path()} "
+                    f"({size} actor(s))",
+                    flush=True,
+                )
+            self.stop_event.wait(FILE_WATCH_INTERVAL_S)
+
+    # -- hardware telemetry (CPU/RAM stand in for GPU telemetry) ----------
+    def telemetry_loop(self) -> None:
+        try:
+            import psutil
+        except Exception:  # noqa: BLE001
+            return
+        while not self.stop_event.is_set():
+            CPU_PERCENT.set(psutil.cpu_percent(interval=None))
+            MEMORY_PERCENT.set(psutil.virtual_memory().percent)
+            self.stop_event.wait(2.0)
+
+    # -- drift score tail (data/drift_score.json written by app/drift.py) -
+    def drift_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                payload = json.loads(DRIFT_SCORE_FILE.read_text(encoding="utf-8"))
+                # drift.py writes {"drift_detected", "drift_share", ...};
+                # accept the older key spellings too.
+                score = payload.get(
+                    "drift_share",
+                    payload.get("drift_score", payload.get("score")),
+                )
+                if score is not None:
+                    DRIFT_SCORE.set(float(score))
+            except (OSError, ValueError, TypeError):
+                pass  # file absent until drift.py runs; gauge stays unset
+            self.stop_event.wait(5.0)
+
+    # -- lifecycle ---------------------------------------------------------
+    def run(self) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(RESULTS_DB))
+        try:
+            conn.execute(RESULTS_SCHEMA)
+            conn.commit()
+        finally:
+            conn.close()
+
+        start_http_server(METRICS_PORT)
+        # Connect to the standalone Ray head (scripts/ray_head.py).
+        # Sandbox networking forces two adaptations (see ray_head.py
+        # and infra/ipv6_shim.c): the head's processes run under an
+        # LD_PRELOAD shim that moves their gRPC onto native IPv6
+        # loopback, and here we stop Ray's bootstrap canonicalizer
+        # from rewriting 127.0.0.1 to the (stream-mangled) overlay
+        # IPv4 perspective address — it must dial [::1] instead.
+        try:
+            import ray._private.services as _ray_services
+
+            _ray_services.get_node_ip_address = lambda address=None: "::1"
+        except Exception:
+            pass
+        ray.init(address=os.environ.get("RAY_ADDRESS", "127.0.0.1:26379"),
+                 ignore_reinit_error=True)
+        scale_pool(1)  # start state: exactly one actor
+        print(
+            f"[consumer] ready: model={current_model_path()} "
+            f"kafka={KAFKA_BOOTSTRAP} metrics=:{METRICS_PORT}",
+            flush=True,
+        )
+
+        self.producer = KafkaProducer(
+            bootstrap_servers=KAFKA_BOOTSTRAP,
+            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+        )
+
+        threads = [
+            threading.Thread(target=self.kafka_pump, name="kafka-pump", daemon=True),
+            threading.Thread(target=self.dispatcher, name="dispatcher", daemon=True),
+            threading.Thread(target=self.file_watcher, name="file-watcher", daemon=True),
+            threading.Thread(target=self.telemetry_loop, name="telemetry", daemon=True),
+            threading.Thread(target=self.drift_loop, name="drift", daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            while not self.stop_event.is_set():
+                self.stop_event.wait(0.5)
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        self.stop_event.set()
+        if self.producer is not None:
+            try:
+                self.producer.flush(timeout=5)
+                self.producer.close(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            ray.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        print("[consumer] shutdown complete", flush=True)
+
+
+def main() -> None:
+    service = InferenceService()
+
+    def _handle_signal(signum, _frame):  # noqa: ANN001
+        print(f"[consumer] received signal {signum}, shutting down", flush=True)
+        service.stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    service.run()
+
+
+if __name__ == "__main__":
+    main()

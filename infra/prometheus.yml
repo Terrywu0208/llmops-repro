@@ -1,0 +1,24 @@
+# Prometheus config — local LLMOps reproduction (ARCHITECTURE.md)
+# Local only, CPU only, zero cost. Prometheus binary runs on :9090.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "gateway"
+    static_configs:
+      - targets: ["localhost:8001"]
+        labels:
+          service: "gateway"
+
+  - job_name: "consumer"
+    static_configs:
+      - targets: ["localhost:8002"]
+        labels:
+          service: "consumer"
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          service: "prometheus"

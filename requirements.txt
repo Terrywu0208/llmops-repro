@@ -1,0 +1,25 @@
+# LLMOps reproduction — local only, CPU only, $0. No cloud services.
+# NOTE: vllm and torch run CPU-only at runtime via config in this project
+# (device=cpu, enforce_eager=True, max_model_len=128) — see ARCHITECTURE.md.
+# Install the CPU wheel of torch for your platform if the default wheel is
+# too large; do NOT add any CUDA / cloud packages.
+
+fastapi>=0.110
+uvicorn>=0.29
+aiokafka>=0.10
+kafka-python>=2.0.2
+ray>=2.10
+vllm>=0.4.0
+mlflow>=2.10
+evidently>=0.4.30
+opentelemetry-sdk>=1.24
+opentelemetry-exporter-otlp>=1.24
+opentelemetry-instrumentation-fastapi>=0.45b0
+prometheus_client>=0.20
+psutil>=5.9
+transformers>=4.40
+tokenizers>=0.15
+torch>=2.2  # CPU runtime in this project (see note above)
+pandas>=2.0
+httpx>=0.27
+requests>=2.31

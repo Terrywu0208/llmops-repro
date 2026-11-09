@@ -1,0 +1,16 @@
+apiVersion: 1
+
+providers:
+  - name: "LLMOps"
+    orgId: 1
+    folder: ""
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      # When Grafana runs from infra/grafana/, provisioners resolve this
+      # relative to the Grafana working dir; for a packaged install copy
+      # dashboards-json/ to /var/lib/grafana/dashboards.
+      path: /home/hatch/workspace/llmops-repro/infra/grafana-provisioning/dashboards-json
+      foldersFromFilesStructure: false

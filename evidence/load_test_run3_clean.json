@@ -1,0 +1,18 @@
+{
+  "n": 24,
+  "concurrency": 8,
+  "shift": false,
+  "base_url": "http://localhost:8000",
+  "sent": 24,
+  "accepted": 24,
+  "succeeded": 24,
+  "failed": 0,
+  "send_failed": 0,
+  "timed_out": 0,
+  "wall_time_s": 10.799,
+  "throughput_req_per_s": 2.222,
+  "latency_source": "server latency_ms",
+  "p50_ms": 6689.97,
+  "p95_ms": 8882.65,
+  "send_errors_sample": []
+}
