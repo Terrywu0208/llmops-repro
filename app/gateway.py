@@ -16,7 +16,9 @@ Observability:
   (gateway_requests_total, gateway_publish_latency).
 
 Config via env: KAFKA_BOOTSTRAP (default localhost:9092),
-GATEWAY_PORT (8000), GATEWAY_METRICS_PORT (8001).
+GATEWAY_PORT (8000), GATEWAY_METRICS_PORT (8001),
+GATEWAY_MAX_INFLIGHT (admission control, issue #10; default 64),
+GATEWAY_INFLIGHT_EXPIRY_S (default 900).
 
 Run:  python app/gateway.py   (or: uvicorn app.gateway:app --port 8000)
 """
@@ -33,7 +35,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 # --------------------------------------------------------------------------
@@ -48,6 +50,12 @@ REQUESTS_TOPIC = os.environ.get("KAFKA_REQUESTS_TOPIC", "inference.requests")
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "8000"))
 METRICS_PORT = int(os.environ.get("GATEWAY_METRICS_PORT", "8001"))
 DEFAULT_MAX_TOKENS = int(os.environ.get("DEFAULT_MAX_TOKENS", "128"))
+# Admission control (issue #10): bound accepted-but-unfinished work so
+# overload fails fast with a retryable 429 instead of silent, unbounded
+# pending latency.
+MAX_INFLIGHT = int(os.environ.get("GATEWAY_MAX_INFLIGHT", "64"))
+INFLIGHT_EXPIRY_S = float(os.environ.get("GATEWAY_INFLIGHT_EXPIRY_S", "900"))
+RETRY_AFTER_S = os.environ.get("GATEWAY_RETRY_AFTER_S", "2")
 CONSUMER_STREAM_URL = os.environ.get(
     "CONSUMER_STREAM_URL", "http://127.0.0.1:8003/stream"
 )
@@ -95,6 +103,60 @@ GATEWAY_PUBLISH_LATENCY = Histogram(
     "Seconds spent publishing a request to Kafka",
     buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
 )
+GATEWAY_REJECTED_TOTAL = Counter(
+    "gateway_rejected_total",
+    "Total /generate requests rejected by admission control (429)",
+)
+
+# Accepted-but-not-yet-completed request ids -> accept time. The
+# sweeper below removes an id when its result row lands in sqlite, or
+# when it expires (a safety valve so a request lost downstream —
+# impossible since issue #7, but belt and braces — cannot leak
+# admission capacity forever).
+_inflight: dict[str, float] = {}
+_inflight_lock = asyncio.Lock()
+
+
+def _existing_result_ids_sync(ids: list[str]) -> set[str]:
+    if not ids or not RESULTS_DB.exists():
+        return set()
+    found: set[str] = set()
+    conn = sqlite3.connect(str(RESULTS_DB), timeout=5.0)
+    try:
+        conn.execute(RESULTS_SCHEMA)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT request_id FROM results WHERE request_id IN ({marks})",
+                chunk,
+            ).fetchall()
+            found.update(r[0] for r in rows)
+    finally:
+        conn.close()
+    return found
+
+
+async def _inflight_sweeper() -> None:
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            async with _inflight_lock:
+                ids = list(_inflight.keys())
+            if not ids:
+                continue
+            done = await asyncio.to_thread(_existing_result_ids_sync, ids)
+            now = time.time()
+            async with _inflight_lock:
+                for rid in ids:
+                    if rid in done or (
+                        now - _inflight.get(rid, now) > INFLIGHT_EXPIRY_S
+                    ):
+                        _inflight.pop(rid, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - sweeping must never kill the app
+            pass
 
 _metrics_started = False
 
@@ -131,9 +193,11 @@ async def lifespan(_app: FastAPI):
         acks="all",
     )
     await producer.start()
+    sweeper = asyncio.create_task(_inflight_sweeper())
     try:
         yield
     finally:
+        sweeper.cancel()
         await producer.stop()
         producer = None
 
@@ -153,7 +217,7 @@ except Exception:  # noqa: BLE001
 # API models
 # --------------------------------------------------------------------------
 class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1)
+    prompt: str = Field(..., min_length=1, max_length=8000)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=512)
 
 
@@ -200,6 +264,8 @@ async def health() -> dict:
         "status": "ok",
         "kafka_bootstrap": KAFKA_BOOTSTRAP,
         "producer_connected": producer is not None,
+        "inflight": len(_inflight),
+        "max_inflight": MAX_INFLIGHT,
         "ts": time.time(),
     }
 
@@ -207,6 +273,18 @@ async def health() -> dict:
 @app.post("/generate", response_model=GenerateResponse, status_code=202)
 async def generate(req: GenerateRequest) -> GenerateResponse:
     request_id = uuid.uuid4().hex
+    # Admission control (issue #10): past the cap, fail fast with a
+    # retryable 429 instead of accepting work whose completion time
+    # nobody can bound.
+    async with _inflight_lock:
+        if len(_inflight) >= MAX_INFLIGHT:
+            GATEWAY_REJECTED_TOTAL.inc()
+            raise HTTPException(
+                status_code=429,
+                detail="too many requests in flight; retry later",
+                headers={"Retry-After": RETRY_AFTER_S},
+            )
+        _inflight[request_id] = time.time()
     message = {
         "request_id": request_id,
         "prompt": req.prompt,
@@ -226,7 +304,14 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
     except Exception:  # noqa: BLE001 - tracing must never break ingestion
         headers = None
     started = time.perf_counter()
-    await producer.send_and_wait(REQUESTS_TOPIC, message, headers=headers)
+    try:
+        await producer.send_and_wait(REQUESTS_TOPIC, message, headers=headers)
+    except Exception as exc:  # noqa: BLE001 - free the admission slot
+        async with _inflight_lock:
+            _inflight.pop(request_id, None)
+        raise HTTPException(
+            status_code=502, detail="failed to enqueue request"
+        ) from exc
     GATEWAY_PUBLISH_LATENCY.observe(time.perf_counter() - started)
     GATEWAY_REQUESTS_TOTAL.inc()
     return GenerateResponse(request_id=request_id)

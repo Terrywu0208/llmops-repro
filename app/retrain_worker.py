@@ -47,6 +47,13 @@ import sys
 import time
 from pathlib import Path
 
+# Gate arithmetic lives in gate_policy (pure stdlib, unit-tested —
+# issue #11); this worker only measures perplexities and calls it.
+try:
+    from app.gate_policy import evaluate_gate
+except Exception:  # noqa: BLE001
+    from gate_policy import evaluate_gate  # type: ignore[no-redef]
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = BASE_DIR / "models"
 DATA_DIR = BASE_DIR / "data"
@@ -361,11 +368,17 @@ def run_training(trigger: dict | None = None) -> Path:
         if orig_eval_lines
         else float("nan")
     )
-    adapt_ok = ppl_after <= ppl_before
-    forget_ok = (not orig_eval_lines) or (
-        ppl_orig_after <= ppl_orig_before * FORGET_TOLERANCE
+    _verdict = evaluate_gate(
+        candidate_new=ppl_after,
+        base_new=ppl_before,
+        candidate_orig=ppl_orig_after,
+        base_orig=ppl_orig_before,
+        has_orig_eval=bool(orig_eval_lines),
+        forget_tolerance=FORGET_TOLERANCE,
     )
-    gate_passed = adapt_ok and forget_ok
+    adapt_ok = _verdict.adaptation_ok
+    forget_ok = _verdict.forgetting_ok
+    gate_passed = _verdict.passed
     log(
         f"eval: retrained perplexity new-domain = {ppl_after:.2f} "
         f"(base {ppl_before:.2f}) -> adaptation {'OK' if adapt_ok else 'FAIL'}"
@@ -404,10 +417,20 @@ def run_training(trigger: dict | None = None) -> Path:
             if orig_eval_lines else float("nan")
         )
         del inc_model
-        inc_adapt_ok = ppl_after <= ppl_inc_new * INCUMBENT_TOLERANCE
-        inc_forget_ok = (not orig_eval_lines) or (
-            ppl_orig_after <= ppl_inc_orig * INCUMBENT_FORGET_TOLERANCE
+        _verdict = evaluate_gate(
+            candidate_new=ppl_after,
+            base_new=ppl_before,
+            candidate_orig=ppl_orig_after,
+            base_orig=ppl_orig_before,
+            incumbent_new=ppl_inc_new,
+            incumbent_orig=ppl_inc_orig,
+            has_orig_eval=bool(orig_eval_lines),
+            forget_tolerance=FORGET_TOLERANCE,
+            incumbent_tolerance=INCUMBENT_TOLERANCE,
+            incumbent_forget_tolerance=INCUMBENT_FORGET_TOLERANCE,
         )
+        inc_adapt_ok = bool(_verdict.incumbent_adaptation_ok)
+        inc_forget_ok = bool(_verdict.incumbent_forgetting_ok)
         log(
             f"eval: incumbent ({incumbent_path.name}) perplexity "
             f"new-domain = {ppl_inc_new:.2f}, original = {ppl_inc_orig:.2f}"
@@ -419,7 +442,7 @@ def run_training(trigger: dict | None = None) -> Path:
             f"{ppl_inc_new * INCUMBENT_TOLERANCE:.2f}), forgetting "
             f"{'OK' if inc_forget_ok else 'FAIL'}"
         )
-        gate_passed = gate_passed and inc_adapt_ok and inc_forget_ok
+        gate_passed = _verdict.passed
         log(f"eval: full gate (dual + incumbent) "
             f"{'PASSED' if gate_passed else 'REJECTED'}")
 

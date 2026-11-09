@@ -1,0 +1,25 @@
+[
+  {
+    "label": "before",
+    "n": 40,
+    "http_counts": {
+      "202": 40
+    },
+    "completed": 40,
+    "completion_median_s": 61.0,
+    "completion_p95_s": 97.2,
+    "completion_max_s": 97.3
+  },
+  {
+    "label": "after",
+    "n": 40,
+    "http_counts": {
+      "429": 24,
+      "202": 16
+    },
+    "completed": 16,
+    "completion_median_s": 28.6,
+    "completion_p95_s": 36.9,
+    "completion_max_s": 37.0
+  }
+]

@@ -60,32 +60,9 @@ def _median(values: list[float]) -> float:
     return round(statistics.median(values), 3) if values else 0.0
 
 
-CONTENTION_RATIO = 0.5  # round req/s below this fraction of the level
-# median is flagged as suspected shared-host contention (issue #3).
-
-
-def flag_contention_outliers(rounds: list[dict]) -> list[dict]:
-    """Flag rounds that look like shared-host contention outliers.
-
-    Every phase of this project observed the same pattern: exactly
-    one round in a level runs 3-5x slower than its siblings because
-    a neighbour on the shared host grabbed the CPU. The flag is
-    diagnostic only - headline medians are unchanged, and the level
-    summary additionally reports `*_median_clean` over unflagged
-    rounds so a reader can confirm the headline does not depend on
-    how the outlier is handled. Needs >= 3 rounds: with fewer, the
-    median is not a stable reference. Mutates and returns `rounds`.
-    """
-    if len(rounds) < 3:
-        for r in rounds:
-            r["suspected_contention"] = False
-        return rounds
-    med = statistics.median(r["req_per_s"] for r in rounds)
-    for r in rounds:
-        r["suspected_contention"] = bool(
-            med > 0 and r["req_per_s"] < CONTENTION_RATIO * med
-        )
-    return rounds
+# The contention-outlier rule lives in bench_stats (pure stdlib) so
+# it is unit-testable (issue #11); re-exported here unchanged.
+from bench_stats import CONTENTION_RATIO, flag_contention_outliers  # noqa: E402,F401
 
 
 def run_one(client: httpx.Client, base: str, prompt: str, timeout: float) -> dict:

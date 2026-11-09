@@ -1,0 +1,24 @@
+{
+  "before_fix_lazy_engine": {
+    "cold_first_request": {
+      "status": "completed",
+      "wall_seconds": 136.6
+    },
+    "warm_second_request": {
+      "status": "completed",
+      "wall_seconds": 4.1
+    }
+  },
+  "after_fix_warmup_at_boot": {
+    "first_request_after_ready": {
+      "status": "completed",
+      "wall_seconds": 2.2
+    },
+    "second_request": {
+      "status": "completed",
+      "wall_seconds": 2.0
+    },
+    "boot_warmup_seconds_logged": 92.8
+  },
+  "note": "Before: the first user request paid the full engine build inside its own latency (136.6s vs 4.1s warm). After: the build happens in scale_pool before 'ready' is printed (92.8s in the startup log), and the first request after ready is a normal warm request."
+}
