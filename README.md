@@ -65,8 +65,12 @@ Selected single measurements (all reproducible from `evidence/`):
   keeping debugging traces.
 - **Eval gate:** LoRA candidate must beat the base model on a held-out
   shifted set, not regress the original domain by >20%, *and* not lose
-  to the currently-serving model by >2% — otherwise it is registered
-  as a candidate only and production never changes.
+  to the currently-serving model by >1.5% — otherwise it is registered
+  as a candidate only and production never changes. The 1.5% is not a
+  guess: candidate and incumbent are scored on the same lines, and a
+  paired bootstrap put the noise floor of that comparison at about
+  ±1.1% (95% CI) on the enlarged 32/40-line eval sets
+  (`scripts/issue1_eval_noise.py`, `evidence/issue1_eval_noise.json`).
 
 ## Architecture
 
