@@ -388,6 +388,11 @@ class InferenceActor:
         last_token_at: float | None = None
         n_tokens = 0
         text = ""
+        # Issue #2 instrumentation: per-delta production timestamps
+        # (ms since generation start), recorded before the queue put so
+        # the stream probe can separate engine cadence from delivery
+        # cadence hop by hop.
+        delta_ts_ms: list[float] = []
         async for out in self._llm.generate(formatted, params, request_id):
             if not out.outputs:
                 continue
@@ -398,6 +403,8 @@ class InferenceActor:
                 if first_token_at is None:
                     first_token_at = now
                 last_token_at = now
+                if token_queue is not None:
+                    delta_ts_ms.append(round((now - started) * 1000.0, 1))
             if token_queue is not None and delta:
                 try:
                     # put_async: the sync put() blocks this actor's
@@ -425,6 +432,7 @@ class InferenceActor:
             "gen_seconds": gen_s,
             "ttft_seconds": ttft_s,
             "tpot_seconds": tpot_s,
+            "delta_ts_ms": delta_ts_ms,
         }
 
     def model_path(self) -> str:
@@ -771,6 +779,8 @@ class InferenceService:
     # -- direct streaming service (:8003, SSE; bypasses Kafka) ----------
     def start_stream_server(self) -> None:
         try:
+            import asyncio
+
             import uvicorn
             from fastapi import Body, FastAPI
             from fastapi.responses import StreamingResponse
@@ -780,6 +790,35 @@ class InferenceService:
             return
 
         stream_app = FastAPI(title="LLMOps Stream", version="1.0.0")
+
+        # Issue #2 fix: pre-created, pre-warmed Ray Queue pool.
+        # A fresh ray.util.queue.Queue spawns a new queue actor per
+        # request, and its first put_async blocks ~0.8s on this host
+        # (measured 800-865 ms; up to several seconds under engine
+        # load) while the actor process starts. That block landed on
+        # the FIRST token: the actor's generation loop stalled, vLLM
+        # aggregated the backlog, and the client saw a long silence
+        # followed by a burst. Queues are therefore created and
+        # warmed (one put/get round trip) once at startup and leased
+        # per request; see evidence/issue2_stream_cadence.json.
+        queue_pool: "queue.Queue[Any]" = queue.Queue()
+
+        def _make_warm_queue() -> Any:
+            warm = RayQueue(maxsize=4096)
+            warm.put({"__warmup__": True})
+            warm.get()
+            return warm
+
+        pool_size = int(os.environ.get("LLMOPS_STREAM_QUEUE_POOL", "4"))
+        for _ in range(max(0, pool_size)):
+            try:
+                queue_pool.put(_make_warm_queue())
+            except Exception as exc:  # noqa: BLE001
+                print(f"[consumer] stream queue warm-up failed: {exc}",
+                      flush=True)
+                break
+        print(f"[consumer] stream queue pool ready: "
+              f"{queue_pool.qsize()} warm queue(s)", flush=True)
 
         @stream_app.post("/stream")
         async def stream(payload: dict = Body(...)):
@@ -794,19 +833,42 @@ class InferenceService:
             actor = pick_actor()
             if actor is None:
                 return {"error": "no actors available"}
-            token_queue = RayQueue(maxsize=4096)
+            # Lease a pre-warmed queue (issue #2). If the pool is
+            # exhausted, fall back to a fresh queue but warm it BEFORE
+            # dispatching generation, so the queue-actor cold start is
+            # paid up front instead of landing on the first token.
+            pooled = True
+            try:
+                token_queue = queue_pool.get_nowait()
+            except queue.Empty:
+                pooled = False
+                token_queue = RayQueue(maxsize=4096)
+                await token_queue.put_async({"__warmup__": True})
+                await token_queue.get_async()
             request_id = "stream-" + uuid.uuid4().hex
             started = time.time()
             ref = actor.generate_one.remote(
                 request_id, prompt_text, max_toks, token_queue
             )
 
-            async def event_source():
+            stream_completed = [False]
+
+            async def _event_source_body():
                 first_at: float | None = None
+                # Issue #2 instrumentation: when each delta became
+                # available to this relay (ms since relay start). The
+                # gaps of this series vs the actor's delta_ts_ms gaps
+                # show whether merging happens in the Ray queue hop or
+                # further downstream (HTTP / client side).
+                relay_t0 = time.perf_counter()
+                relay_ts_ms: list[float] = []
                 while True:
                     delta = await token_queue.get_async()
                     if delta is None:
                         break
+                    relay_ts_ms.append(
+                        round((time.perf_counter() - relay_t0) * 1000.0, 1)
+                    )
                     if first_at is None:
                         first_at = time.time()
                     yield f"data: {json.dumps({'token': delta})}\n\n"
@@ -814,7 +876,13 @@ class InferenceService:
                     stats = ray.get(ref)
                 except Exception as exc:  # noqa: BLE001
                     stats = {"error": type(exc).__name__}
+                stream_completed[0] = True
                 payload = {"done": True, "stats": stats}
+                if os.environ.get("LLMOPS_STREAM_DEBUG") == "1":
+                    payload["timing"] = {
+                        "actor_delta_ts_ms": stats.get("delta_ts_ms"),
+                        "consumer_relay_ts_ms": relay_ts_ms,
+                    }
                 yield f"data: {json.dumps(payload)}\n\n"
                 # Persist for observability parity with the Kafka path.
                 try:
@@ -838,6 +906,32 @@ class InferenceService:
                     })
                 except Exception:  # noqa: BLE001
                     pass
+
+            async def event_source():
+                try:
+                    async for chunk in _event_source_body():
+                        yield chunk
+                finally:
+                    if pooled and stream_completed[0]:
+                        # Generation finished and the end-of-stream
+                        # sentinel was consumed; drain any stragglers
+                        # and return the queue to the pool for reuse.
+                        try:
+                            while True:
+                                await asyncio.wait_for(
+                                    token_queue.get_async(), timeout=0.05
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        queue_pool.put(token_queue)
+                    elif pooled:
+                        # Stream aborted mid-generation: the actor may
+                        # still write to this queue, so retire it
+                        # instead of leasing it to another request.
+                        try:
+                            token_queue.shutdown()
+                        except Exception:  # noqa: BLE001
+                            pass
 
             return StreamingResponse(event_source(), media_type="text/event-stream")
 
