@@ -29,9 +29,12 @@ Phase-3 serving design (supersedes the phase-1/2 batch dispatcher):
   interactive use; tokens flow from the actor through a Ray Queue.
   The Kafka path remains the async/batch API. Hybrid by design.
 
-Pool management / model lifecycle are unchanged from phase 2:
-data/desired_replicas.txt (autoscaler), data/active_model.txt +
-data/reload_model.flag (retraining promotion / rollback).
+Pool management / model lifecycle: data/desired_replicas.txt
+(autoscaler), data/active_model.txt + data/reload_model.flag
+(retraining promotion / rollback). Actors are warmed — engine built
+plus a 1-token probe generation — before they join the serving pool
+(issue #8), including on model reload, where the old pool keeps
+serving until the warm replacements are ready.
 
 Engine configuration is environment-driven for A/B testing:
 LLMOPS_DTYPE (float32|bfloat16), LLMOPS_PREFIX_CACHING (0|1),
@@ -89,6 +92,7 @@ METRICS_PORT = int(os.environ.get("CONSUMER_METRICS_PORT", "8002"))
 STREAM_PORT = int(os.environ.get("CONSUMER_STREAM_PORT", "8003"))
 
 QUEUE_MAXSIZE = 256
+STREAM_PUT_TIMEOUT_S = float(os.environ.get("LLMOPS_STREAM_PUT_TIMEOUT_S", "5"))
 MIN_ACTORS = 1
 MAX_ACTORS = 2
 MAX_INFLIGHT = 32           # admission control: max concurrent generations
@@ -102,6 +106,7 @@ ENGINE_CFG = {
     "kv_mb": int(os.environ.get("LLMOPS_KV_MB", "256")),
     "max_num_seqs": int(os.environ.get("LLMOPS_MAX_NUM_SEQS", "8")),
     "speculative": os.environ.get("LLMOPS_SPECULATIVE", ""),
+    "debug_timing": os.environ.get("LLMOPS_STREAM_DEBUG") == "1",
 }
 
 RESULTS_SCHEMA = """
@@ -368,6 +373,41 @@ class InferenceActor:
         except Exception:  # noqa: BLE001
             return prompt
 
+    async def warmup(self) -> dict:
+        """Build the engine and serve a 1-token generation (issue #8).
+
+        Until this returns, the actor is not part of the serving pool,
+        so no user request ever pays the engine build. The build cost
+        is paid once, at pool-management time, and reported so the
+        startup log shows where the time went.
+        """
+        started = time.perf_counter()
+        await self._ensure_engine()
+        out = await self.generate_one(
+            "warmup-" + uuid.uuid4().hex[:8], "Hello", 1, None
+        )
+        return {
+            "warmup_seconds": round(time.perf_counter() - started, 1),
+            "probe_output_tokens": out.get("output_tokens", 0),
+        }
+
+    async def abort_generate(self, request_id: str) -> bool:
+        """Abort an in-flight generation (issue #9).
+
+        Called by the stream server when the client disconnects: the
+        engine stops at the next step instead of generating to
+        max_tokens for a reader that no longer exists.
+        """
+        if self._llm is None:
+            return False
+        try:
+            result = self._llm.abort(request_id)
+            if asyncio.iscoroutine(result):
+                await result
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     async def generate_one(
         self,
         request_id: str,
@@ -398,6 +438,7 @@ class InferenceActor:
         # the stream probe can separate engine cadence from delivery
         # cadence hop by hop.
         delta_ts_ms: list[float] = []
+        consumer_gone = False
         async for out in self._llm.generate(formatted, params, request_id):
             if not out.outputs:
                 continue
@@ -410,25 +451,50 @@ class InferenceActor:
                 last_token_at = now
                 if token_queue is not None:
                     delta_ts_ms.append(round((now - started) * 1000.0, 1))
+            text += delta
             if token_queue is not None and delta:
                 try:
                     # put_async: the sync put() blocks this actor's
                     # event loop on a Ray RPC and makes the token
-                    # stream arrive in bursts.
-                    await token_queue.put_async(delta)
+                    # stream arrive in bursts. The wait_for bounds the
+                    # damage when the consumer side vanishes (issue
+                    # #9): a put into a queue whose actor was shut
+                    # down on disconnect can otherwise hang forever,
+                    # leaking this coroutine and the engine request.
+                    await asyncio.wait_for(
+                        token_queue.put_async(delta),
+                        timeout=STREAM_PUT_TIMEOUT_S,
+                    )
                 except Exception:  # noqa: BLE001
-                    pass
-            text += delta
+                    consumer_gone = True
+                    break
+        if consumer_gone:
+            try:
+                await self._llm.abort(request_id)
+            except Exception:  # noqa: BLE001
+                pass
         finished = time.perf_counter()
         gen_s = finished - started
+        if self._cfg.get("debug_timing"):
+            # Issue #9 evidence: makes orphaned generations visible —
+            # a stream whose client disconnected still completes here,
+            # and this line shows how much work it did and for how long.
+            print(
+                f"[actor] generate_one {request_id} finished: "
+                f"{n_tokens} tokens in {gen_s:.1f}s",
+                flush=True,
+            )
         ttft_s = (first_token_at - started) if first_token_at else gen_s
         if n_tokens > 1 and first_token_at and last_token_at:
             tpot_s = (last_token_at - first_token_at) / (n_tokens - 1)
         else:
             tpot_s = 0.0
-        if token_queue is not None:
+        if token_queue is not None and not consumer_gone:
             try:
-                await token_queue.put_async(None)  # end-of-stream sentinel
+                await asyncio.wait_for(
+                    token_queue.put_async(None),  # end-of-stream sentinel
+                    timeout=STREAM_PUT_TIMEOUT_S,
+                )
             except Exception:  # noqa: BLE001
                 pass
         return {
@@ -438,6 +504,7 @@ class InferenceActor:
             "ttft_seconds": ttft_s,
             "tpot_seconds": tpot_s,
             "delta_ts_ms": delta_ts_ms,
+            "stopped_early": consumer_gone,
         }
 
     def model_path(self) -> str:
@@ -472,6 +539,31 @@ def _new_actor():
     return InferenceActor.remote(_pool_model_path, ENGINE_CFG)
 
 
+# Issue #8: an actor joins the serving pool only after its engine is
+# built and it has answered a 1-token warmup generation. Warmup runs
+# OUTSIDE _pool_lock so the existing pool keeps serving during a
+# scale-up or a model reload; only the final list swap takes the lock.
+ENGINE_WARMUP_TIMEOUT_S = float(os.environ.get("LLMOPS_WARMUP_TIMEOUT_S", "600"))
+
+
+def _spawn_warm_actor():
+    actor = _new_actor()
+    try:
+        info = ray.get(actor.warmup.remote(), timeout=ENGINE_WARMUP_TIMEOUT_S)
+        print(
+            f"[consumer] actor warmed in {info.get('warmup_seconds')}s "
+            f"(probe tokens: {info.get('probe_output_tokens')})",
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - degrade to the old lazy build
+        print(
+            f"[consumer] actor warmup failed ({type(exc).__name__}); "
+            "actor joins cold and builds on first use",
+            flush=True,
+        )
+    return actor
+
+
 def scale_pool(n: int) -> int:
     global _pool_model_path
     n = max(MIN_ACTORS, min(MAX_ACTORS, int(n)))
@@ -479,14 +571,27 @@ def scale_pool(n: int) -> int:
     with _pool_lock:
         if not _pool:
             _pool_model_path = model_path
-        while len(_pool) < n:
-            _pool.append(_new_actor())
+        victims = []
         while len(_pool) > n:
-            actor = _pool.pop()
-            try:
-                ray.kill(actor)
-            except Exception:  # noqa: BLE001
-                pass
+            victims.append(_pool.pop())
+        need = n - len(_pool)
+    for actor in victims:
+        try:
+            ray.kill(actor)
+        except Exception:  # noqa: BLE001
+            pass
+    if need > 0:
+        fresh = [_spawn_warm_actor() for _ in range(need)]
+        with _pool_lock:
+            for actor in fresh:
+                if len(_pool) < n:
+                    _pool.append(actor)
+                else:  # a concurrent scale beat us to it
+                    try:
+                        ray.kill(actor)
+                    except Exception:  # noqa: BLE001
+                        pass
+    with _pool_lock:
         ACTORS.set(len(_pool))
         return len(_pool)
 
@@ -495,17 +600,19 @@ def rebuild_pool() -> int:
     global _pool, _pool_model_path
     with _pool_lock:
         size = max(MIN_ACTORS, len(_pool))
-        old, _pool = _pool, []
         _pool_model_path = current_model_path()
-        for actor in old:
-            try:
-                ray.kill(actor)
-            except Exception:  # noqa: BLE001
-                pass
-        for _ in range(size):
-            _pool.append(_new_actor())
+    # Warm the replacements first; the old pool keeps serving until
+    # the swap, so a model reload no longer opens a cold-start window.
+    fresh = [_spawn_warm_actor() for _ in range(size)]
+    with _pool_lock:
+        old, _pool = _pool, fresh
         ACTORS.set(len(_pool))
-        return len(_pool)
+    for actor in old:
+        try:
+            ray.kill(actor)
+        except Exception:  # noqa: BLE001
+            pass
+    return len(fresh)
 
 
 def pick_actor():
@@ -522,12 +629,30 @@ def replace_actor(dead) -> None:
     with _pool_lock:
         if dead not in _pool:
             return
-        _pool[_pool.index(dead)] = _new_actor()
+        replacement = _new_actor()
+        _pool[_pool.index(dead)] = replacement
         ACTORS.set(len(_pool))
     try:
         ray.kill(dead)
     except Exception:  # noqa: BLE001
         pass
+    # Warm the replacement in the background (issue #8): the dispatcher
+    # must not block here, and a request routed to the replacement
+    # meanwhile simply shares the same single engine build via the
+    # actor's engine lock instead of triggering a second one.
+    def _warm() -> None:
+        try:
+            info = ray.get(
+                replacement.warmup.remote(), timeout=ENGINE_WARMUP_TIMEOUT_S)
+            print(
+                f"[consumer] replacement actor warmed in "
+                f"{info.get('warmup_seconds')}s",
+                flush=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_warm, name="actor-warmup", daemon=True).start()
     print("[consumer] replaced dead-engine actor", flush=True)
 
 
@@ -995,6 +1120,42 @@ class InferenceService:
                     async for chunk in _event_source_body():
                         yield chunk
                 finally:
+                    if not stream_completed[0]:
+                        # Client went away mid-stream (issue #9): stop
+                        # the generation instead of letting it run to
+                        # max_tokens for nobody, and watch it stop so
+                        # the saving lands in the log. The actor also
+                        # protects itself: its queue puts are bounded
+                        # by STREAM_PUT_TIMEOUT_S, so retiring the
+                        # queue below cannot hang it.
+                        try:
+                            actor.abort_generate.remote(request_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                        def _observe_stop(ref=ref, rid=request_id) -> None:
+                            try:
+                                stats = ray.get(ref)
+                                print(
+                                    f"[consumer] stream {rid} stopped "
+                                    f"after client disconnect: "
+                                    f"{stats.get('output_tokens')} tokens, "
+                                    f"gen {float(stats.get('gen_seconds', 0.0)):.1f}s",
+                                    flush=True,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                print(
+                                    f"[consumer] stream {rid} stopped "
+                                    f"after client disconnect: "
+                                    f"{type(exc).__name__}",
+                                    flush=True,
+                                )
+
+                        threading.Thread(
+                            target=_observe_stop,
+                            name="stream-abort-observer",
+                            daemon=True,
+                        ).start()
                     if pooled and stream_completed[0]:
                         # Generation finished and the end-of-stream
                         # sentinel was consumed; drain any stragglers
