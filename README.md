@@ -246,6 +246,10 @@ Prometheus `:9090` · gateway docs `:8000/docs`.
 - Medians of 2–3 rounds. On a shared host, individual rounds
   occasionally run 3–5× slower (neighbour contention); medians reject
   them, and the raw rounds are kept in the JSON for inspection.
+  `benchmark.py` also flags such rounds automatically
+  (`suspected_contention`, req/s < 50% of the level median, ≥3 rounds)
+  and reports clean medians beside the headline ones — regression
+  test: `scripts/test_benchmark_outliers.py`.
 - A/B comparisons change exactly one variable against a same-session
   control wherever the host allows it.
 
