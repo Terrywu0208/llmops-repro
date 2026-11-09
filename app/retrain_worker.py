@@ -67,15 +67,29 @@ MLFLOW_EXPERIMENT = "llmops-retraining"
 TRAIN_STEPS = 30
 BATCH_LINES = 4
 MAX_LEN = 128
-EVAL_HOLDOUT_LINES = 12
-ORIG_EVAL_LINES = 12
+EVAL_HOLDOUT_LINES = 32
+ORIG_EVAL_LINES = 40
 FORGET_TOLERANCE = 1.20  # original-domain perplexity may grow at most 20%
 # Phase-4 station 19: the candidate must also not lose to the model
 # currently in production (the incumbent). Beating the base model is
 # not enough once a good version is already serving — a candidate
 # that is worse than the incumbent would regress production.
-INCUMBENT_TOLERANCE = 1.02       # new-domain: allow 2% measurement noise
-INCUMBENT_FORGET_TOLERANCE = 1.05  # original-domain vs incumbent: 5%
+#
+# Issue #1 policy (decided from measurement, not by feel): the gate
+# scores candidate and incumbent on the SAME lines, so the noise
+# that matters is the standard error of the paired per-line loss
+# difference. A paired bootstrap over the actual v3/v4 gate pair
+# (scripts/issue1_eval_noise.py, evidence/issue1_eval_noise.json)
+# measured the 95% CI half-width of that difference at +/-1.86%
+# (shifted) and +/-2.24% (original) with the old 12-line sets, and
+# +/-1.11% / +/-1.24% at the enlarged 32/40-line sets above. The
+# tolerances below are ~1.4-2x those enlarged-set half-widths:
+# strict (tolerance 1.00) would falsely reject a truly-equal
+# candidate about half the time, while the old 2%/5% values were
+# looser than the noise requires. Re-measure before changing the
+# eval sizes again.
+INCUMBENT_TOLERANCE = 1.015       # new-domain vs incumbent: 1.5%
+INCUMBENT_FORGET_TOLERANCE = 1.025  # original-domain vs incumbent: 2.5%
 ORIG_CORPUS = DATA_DIR / "corpus.txt"
 LORA_R = 8
 LORA_ALPHA = 16

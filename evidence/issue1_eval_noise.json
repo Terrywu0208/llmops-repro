@@ -1,0 +1,32 @@
+{
+  "sets": {
+    "shifted_holdout_n": 32,
+    "orig_spread_n": 40
+  },
+  "shifted": {
+    "paired_delta_full_pool_ratio": 1.0004,
+    "at_n12": {
+      "se_log": 0.00926,
+      "ci95_halfwidth_log": 0.01839,
+      "ci95_halfwidth_ratio_pct": 1.86
+    },
+    "at_enlarged_n": {
+      "se_log": 0.00562,
+      "ci95_halfwidth_log": 0.01104,
+      "ci95_halfwidth_ratio_pct": 1.11
+    }
+  },
+  "orig": {
+    "paired_delta_full_pool_ratio": 0.992,
+    "at_n12": {
+      "se_log": 0.01141,
+      "ci95_halfwidth_log": 0.02212,
+      "ci95_halfwidth_ratio_pct": 2.24
+    },
+    "at_enlarged_n": {
+      "se_log": 0.00624,
+      "ci95_halfwidth_log": 0.01233,
+      "ci95_halfwidth_ratio_pct": 1.24
+    }
+  }
+}
