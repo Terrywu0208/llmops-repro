@@ -1,0 +1,16 @@
+[
+  {
+    "label": "before",
+    "counts": {
+      "pending": 10
+    },
+    "total": 10
+  },
+  {
+    "label": "after",
+    "counts": {
+      "completed": 10
+    },
+    "total": 10
+  }
+]
