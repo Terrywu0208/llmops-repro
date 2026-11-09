@@ -1,0 +1,26 @@
+name: CI
+
+# The test suite is pure stdlib on purpose (issue #11): it covers the
+# two pieces of arithmetic that can silently do damage — the model
+# promotion gate and the benchmark outlier rule — and needs no
+# torch / vLLM / Kafka, so CI stays fast and free-tier friendly.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: pip install pytest
+      - name: Run tests
+        run: python -m pytest tests/ -q
+      - name: Syntax-check the application modules
+        run: python -m py_compile app/*.py scripts/*.py
