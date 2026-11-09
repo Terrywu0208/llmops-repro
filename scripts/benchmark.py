@@ -60,6 +60,34 @@ def _median(values: list[float]) -> float:
     return round(statistics.median(values), 3) if values else 0.0
 
 
+CONTENTION_RATIO = 0.5  # round req/s below this fraction of the level
+# median is flagged as suspected shared-host contention (issue #3).
+
+
+def flag_contention_outliers(rounds: list[dict]) -> list[dict]:
+    """Flag rounds that look like shared-host contention outliers.
+
+    Every phase of this project observed the same pattern: exactly
+    one round in a level runs 3-5x slower than its siblings because
+    a neighbour on the shared host grabbed the CPU. The flag is
+    diagnostic only - headline medians are unchanged, and the level
+    summary additionally reports `*_median_clean` over unflagged
+    rounds so a reader can confirm the headline does not depend on
+    how the outlier is handled. Needs >= 3 rounds: with fewer, the
+    median is not a stable reference. Mutates and returns `rounds`.
+    """
+    if len(rounds) < 3:
+        for r in rounds:
+            r["suspected_contention"] = False
+        return rounds
+    med = statistics.median(r["req_per_s"] for r in rounds)
+    for r in rounds:
+        r["suspected_contention"] = bool(
+            med > 0 and r["req_per_s"] < CONTENTION_RATIO * med
+        )
+    return rounds
+
+
 def run_one(client: httpx.Client, base: str, prompt: str, timeout: float) -> dict:
     started = time.perf_counter()
     request_id = ""
@@ -183,12 +211,20 @@ def main() -> int:
                 rounds.append(entry)
                 print(f"level {level} round {rnd + 1}: {json.dumps(entry)}")
             split = feature_split(all_ids)
+            flag_contention_outliers(rounds)
+            clean = [r for r in rounds if not r["suspected_contention"]]
             level_entry = {
                 "concurrency": level,
                 "n_per_round": args.n,
                 "rounds": rounds,
                 "req_per_s_median": _median([r["req_per_s"] for r in rounds]),
                 "tokens_per_s_median": _median([r["tokens_per_s"] for r in rounds]),
+                "req_per_s_median_clean": _median(
+                    [r["req_per_s"] for r in clean]),
+                "tokens_per_s_median_clean": _median(
+                    [r["tokens_per_s"] for r in clean]),
+                "contention_flagged_rounds": [
+                    r["round"] for r in rounds if r["suspected_contention"]],
                 "latency_p50_s_median": _median([r["latency_p50_s"] for r in rounds]),
                 "latency_p95_s_median": _median([r["latency_p95_s"] for r in rounds]),
                 "latency_p99_s_median": _median([r["latency_p99_s"] for r in rounds]),
@@ -211,6 +247,15 @@ def main() -> int:
             f"| {e['latency_p50_s_median']} | {e['latency_p95_s_median']} "
             f"| {s['queue_wait_ms']} | {s['ttft_ms']} | {s['gen_ms']} | {s['tpot_ms']} |"
         )
+    for e in results:
+        if e["contention_flagged_rounds"]:
+            print(
+                f"note: concurrency {e['concurrency']}: round(s) "
+                f"{e['contention_flagged_rounds']} flagged as suspected "
+                f"contention (req/s < {CONTENTION_RATIO:.0%} of the level "
+                f"median); clean medians: {e['req_per_s_median_clean']} "
+                f"req/s, {e['tokens_per_s_median_clean']} tok/s"
+            )
     return 0
 
 
