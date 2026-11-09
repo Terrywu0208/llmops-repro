@@ -291,9 +291,15 @@ Specific to this sandbox (a gVisor-style overlay network):
   caching are scale-dependent and are stated at this scale.
 - Single node, single broker, SQLite stores: this is a reproduction
   for learning and demonstration, not a production deployment.
-- Streaming works, but on this host SSE events arrive in small bursts
-  (vLLM's output processing + Ray RPC latency); server-side TTFT/TPOT
-  are the precise numbers.
+- Streaming cadence was investigated hop by hop (issue #2): the
+  visible "silence, then a burst" at stream start was a per-request
+  Ray queue-actor cold start (~0.8 s, up to ~7.8 s under engine load)
+  blocking the actor's first queue put while vLLM aggregated the
+  backlog. The stream server now leases pre-warmed queues from a
+  pool, and warm-run measurements show client-side gaps matching
+  actor production gaps within a few ms (max ≤ ~90 ms) — the
+  remaining cadence is the engine's own step rhythm, not delivery
+  merging. Evidence: `evidence/issue2_stream_cadence.json`.
 
 ## Status
 
