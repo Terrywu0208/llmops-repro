@@ -1,0 +1,26 @@
+{
+  "transport": "stream",
+  "longs": 2,
+  "shorts": 4,
+  "rounds": [
+    {
+      "makespan_s": 26.15,
+      "long": {
+        "n": 2,
+        "ok": 2,
+        "latency_p50_s": 23.79,
+        "latency_p95_s": 24.83,
+        "ttft_p50_s": 22.633,
+        "ttft_p95_s": 23.829
+      },
+      "short": {
+        "n": 4,
+        "ok": 4,
+        "latency_p50_s": 24.15,
+        "latency_p95_s": 26.15,
+        "ttft_p50_s": 21.544,
+        "ttft_p95_s": 22.534
+      }
+    }
+  ]
+}

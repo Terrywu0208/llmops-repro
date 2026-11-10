@@ -1,0 +1,22 @@
+{
+  "transport": "stream",
+  "longs": 3,
+  "shorts": 12,
+  "rounds": [
+    {
+      "makespan_s": 1.04,
+      "long": {
+        "n": 3,
+        "ok": 0,
+        "latency_p50_s": null,
+        "latency_p95_s": null
+      },
+      "short": {
+        "n": 12,
+        "ok": 0,
+        "latency_p50_s": null,
+        "latency_p95_s": null
+      }
+    }
+  ]
+}

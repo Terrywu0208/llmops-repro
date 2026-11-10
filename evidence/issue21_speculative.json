@@ -1,0 +1,43 @@
+{
+  "issue": 21,
+  "question": "Does n-gram (prompt-lookup) speculative decoding, worth +77% on the 135M, help the Qwen2.5-1.5B W8A8 CPU production profile?",
+  "method": "Same gateway benchmark and workload as the issue-24 baseline (spec OFF). Spec ON arm: full conc-1 run was aborted after 14+ requests when the direction was already decisive (engine metrics + per-request latencies), and replaced with a shortened conc-4 arm (n=6, 1 round) to confirm at concurrency.",
+  "baseline_spec_off": {
+    "conc1": {
+      "req_per_s": 0.184,
+      "tokens_per_s": 10.1
+    },
+    "conc4": {
+      "req_per_s": 0.506,
+      "tokens_per_s": 27.8,
+      "latency_p50_s": 6.04
+    }
+  },
+  "spec_on": {
+    "conc1": {
+      "engine_generation_tokens_per_s": 3.7,
+      "request_latency_range_s": [
+        8.4,
+        38.3
+      ],
+      "note": "from engine metrics + results.db during the aborted full run"
+    },
+    "conc4": {
+      "req_per_s": 0.117,
+      "tokens_per_s": 6.2,
+      "latency_p50_s": 15.38,
+      "source": "evidence/benchmark_qwen_spec_c4.json"
+    }
+  },
+  "engine_metrics": {
+    "mean_acceptance_length": [
+      1.83,
+      2.0
+    ],
+    "drafted_tokens_per_step": 5,
+    "interpretation": "of 6 positions verified per step (5 drafts + 1 bonus), fewer than 2 tokens advance on average"
+  },
+  "verdict": "REJECTED for the 1.5B CPU profile: ~2.7x slower at conc 1 (engine throughput), ~4.3x slower at conc 4.",
+  "mechanism": "Prompt-lookup drafts come from n-grams already in the prompt/output; the benchmark (and typical chat) answers are free-form factual text with almost no repeated n-grams, so acceptance collapses. On CPU the forward pass is the entire cost, so verifying 5 mostly-wrong drafts per step is pure overhead. At 135M the same technique won (+77%) because the forward pass was ~7x cheaper and the win came through batching dynamics; the technique is workload- and scale-dependent, not universally good.",
+  "profile_change": "None. LLMOPS_SPECULATIVE stays unset in the qwen profile."
+}

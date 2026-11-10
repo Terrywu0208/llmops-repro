@@ -1,0 +1,63 @@
+{
+  "issue": 23,
+  "arms": {
+    "A_fifo_inflight32": {
+      "file": "bench_mixed_gw_fifo.json",
+      "rounds": [
+        {
+          "makespan_s": 133.23,
+          "long_p50_s": 130.7,
+          "short_p50_s": 128.65,
+          "short_p95_s": 133.22
+        },
+        {
+          "makespan_s": 14.19,
+          "long_p50_s": 12.89,
+          "short_p50_s": 9.8,
+          "short_p95_s": 14.18
+        }
+      ]
+    },
+    "B_priority_inflight4": {
+      "file": "bench_mixed_gw_prio4.json",
+      "rounds": [
+        {
+          "makespan_s": 13.09,
+          "long_p50_s": 12.0,
+          "short_p50_s": 7.77,
+          "short_p95_s": 12.52
+        },
+        {
+          "makespan_s": 12.61,
+          "long_p50_s": 12.27,
+          "short_p50_s": 7.12,
+          "short_p95_s": 12.25
+        }
+      ]
+    }
+  },
+  "method_note": "Back-to-back reruns on the same host conditions (earlier runs were discarded: the first B run was contaminated by an actor death + unrelated host load; the archived files are bench_mixed_gw_prio4_contaminated.json and bench_mixed_gw_fifo_early.json). In the A rerun, round 1 was hit by an actor death (13 requeues, replacement warmed in 14.6s) \u2014 the same fragility issue #24 documented, under both policies \u2014 so round 2 is arm A's clean read; arm B was clean in both rounds.",
+  "clean_comparison": {
+    "A_fifo_round2": {
+      "long_p50_s": 12.89,
+      "short_p50_s": 9.8,
+      "short_p95_s": 14.18,
+      "makespan_s": 14.19
+    },
+    "B_priority_rounds": [
+      {
+        "long_p50_s": 12.0,
+        "short_p50_s": 7.77,
+        "short_p95_s": 12.52,
+        "makespan_s": 13.09
+      },
+      {
+        "long_p50_s": 12.27,
+        "short_p50_s": 7.12,
+        "short_p95_s": 12.25,
+        "makespan_s": 12.61
+      }
+    ]
+  },
+  "verdict": "Priority dispatch + admission aligned to engine capacity wins on every clean metric: short p50 -27%, short p95 -14%, makespan -11%, long requests unaffected. Adopted as the profile default (LLMOPS_MAX_INFLIGHT=4 in the qwen profile; priority is already the consumer default). The bigger structural finding stands: with admission 32 >> seqs 4, requests waited inside vLLM FCFS where no policy can reach them \u2014 alignment is what makes the priority queue real."
+}

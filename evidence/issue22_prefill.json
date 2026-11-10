@@ -1,0 +1,73 @@
+{
+  "issue": 22,
+  "workload": "gateway (Kafka) transport, burst of 3 long (~1250-token) + 12 short prompts, 2 rounds per arm; round 1 in every arm is polluted by cold-start effects (~27-33s makespans), round 2 is the clean read",
+  "arms": {
+    "256": [
+      {
+        "makespan_s": 26.73,
+        "long_p50_s": 19.94,
+        "short_p50_s": 22.69,
+        "short_p95_s": 26.73
+      },
+      {
+        "makespan_s": 11.16,
+        "long_p50_s": 10.55,
+        "short_p50_s": 6.02,
+        "short_p95_s": 11.04
+      }
+    ],
+    "512": [
+      {
+        "makespan_s": 27.22,
+        "long_p50_s": 23.98,
+        "short_p50_s": 10.4,
+        "short_p95_s": 27.21
+      },
+      {
+        "makespan_s": 11.7,
+        "long_p50_s": 11.2,
+        "short_p50_s": 7.29,
+        "short_p95_s": 11.69
+      }
+    ],
+    "1024": [
+      {
+        "makespan_s": 33.49,
+        "long_p50_s": 32.98,
+        "short_p50_s": 13.83,
+        "short_p95_s": 33.48
+      },
+      {
+        "makespan_s": 13.98,
+        "long_p50_s": 11.33,
+        "short_p50_s": 10.36,
+        "short_p95_s": 13.98
+      }
+    ]
+  },
+  "round2_comparison": {
+    "256": {
+      "long_p50_s": 10.55,
+      "short_p50_s": 6.02,
+      "short_p95_s": 11.04,
+      "makespan_s": 11.16
+    },
+    "512": {
+      "long_p50_s": 11.2,
+      "short_p50_s": 7.29,
+      "short_p95_s": 11.69,
+      "makespan_s": 11.7
+    },
+    "1024": {
+      "long_p50_s": 11.33,
+      "short_p50_s": 10.36,
+      "short_p95_s": 13.98,
+      "makespan_s": 13.98
+    }
+  },
+  "verdict": "Monotonic in the predicted direction: smaller prefill budget -> less decode stalling for short requests, at no measurable cost to long requests (their latency is decode-dominated). Adopt 256 in the qwen profile (was 512). Effect is modest (-17% short p50 vs 512) because with 4 sequences and 3 longs, prefill chunks are only part of the interference; dispatch order (issue #23) is the bigger lever.",
+  "side_findings": [
+    "Stream transport is unsafe at >~6 concurrent streams on this host: each RayQueue is its own actor (~150MB); on-demand fallback queues OOM-kill the engine actor, and the relay then hung forever on the missing end-of-stream sentinel. Fixed with a relay stall timeout (LLMOPS_STREAM_STALL_S, default 120s); pool stays at 4.",
+    "bench_mixed long prompt originally exceeded the gateway 8000-char prompt cap (8,384 chars) and was 422-rejected; fixed to ~4,600 chars. First gateway run therefore measured shorts only and was discarded."
+  ]
+}

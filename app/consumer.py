@@ -95,7 +95,12 @@ QUEUE_MAXSIZE = 256
 STREAM_PUT_TIMEOUT_S = float(os.environ.get("LLMOPS_STREAM_PUT_TIMEOUT_S", "5"))
 MIN_ACTORS = 1
 MAX_ACTORS = 2
-MAX_INFLIGHT = 32           # admission control: max concurrent generations
+MAX_INFLIGHT = int(os.environ.get("LLMOPS_MAX_INFLIGHT", "32"))
+# admission control: max concurrent generations. Issue C: when this
+# window is much larger than the engine's max_num_seqs, requests wait
+# INSIDE the engine (FCFS, un-reorderable) instead of in the
+# dispatcher's policy-ordered queue — align the two to make dispatch
+# priority effective (the qwen profile sets LLMOPS_MAX_INFLIGHT=4).
 MAX_ATTEMPTS = 3            # 1 initial try + up to 2 requeues
 # Issue #15: reliability trio — per-generation timeout, graceful drain
 # bound, and the dead-letter topic for terminally failed requests.
@@ -1278,7 +1283,19 @@ def _install_ray_signal_forwarding() -> None:
 
 class InferenceService:
     def __init__(self) -> None:
-        self.work_queue: "queue.Queue[dict]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        # Issue C: dispatch ordering is policy-driven. "priority"
+        # (default) admits shortest-prompt-first with wait-time aging
+        # so short requests stop queueing behind long generations;
+        # "fifo" restores the original arrival-order behaviour.
+        from app.dispatch_policy import PriorityWorkQueue
+
+        self.work_queue = PriorityWorkQueue(
+            maxsize=QUEUE_MAXSIZE,
+            policy=os.environ.get("LLMOPS_DISPATCH_POLICY", "priority"),
+            aging_chars_per_sec=float(
+                os.environ.get("LLMOPS_DISPATCH_AGING", "100")
+            ),
+        )
         self.stop_event = threading.Event()
         self.producer: Optional[KafkaProducer] = None
         self.offset_tracker = OffsetTracker()
@@ -1733,8 +1750,28 @@ class InferenceService:
                 # further downstream (HTTP / client side).
                 relay_t0 = time.perf_counter()
                 relay_ts_ms: list[float] = []
+                # Issue #22 hardening: if the serving actor dies
+                # mid-stream, its final None sentinel never arrives
+                # and an unbounded get_async() hangs the stream (and
+                # the client) forever. Bound each wait; on a stall,
+                # fall through to the ray.get below, which surfaces
+                # the actor error as the stream's final stats.
+                stall_s = float(
+                    os.environ.get("LLMOPS_STREAM_STALL_S", "120")
+                )
                 while True:
-                    delta = await token_queue.get_async()
+                    try:
+                        delta = await asyncio.wait_for(
+                            token_queue.get_async(), timeout=stall_s
+                        )
+                    except asyncio.TimeoutError:
+                        print(
+                            "[consumer] stream stalled "
+                            f"{stall_s:.0f}s waiting for a token; "
+                            "closing with the generation ref's outcome",
+                            flush=True,
+                        )
+                        break
                     if delta is None:
                         break
                     relay_ts_ms.append(
@@ -1930,6 +1967,12 @@ class InferenceService:
 
     # -- lifecycle ---------------------------------------------------------
     def run(self) -> None:
+        print(
+            "[consumer] dispatch policy: "
+            f"{os.environ.get('LLMOPS_DISPATCH_POLICY', 'priority')} "
+            f"(aging {os.environ.get('LLMOPS_DISPATCH_AGING', '100')} chars/s)",
+            flush=True,
+        )
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(RESULTS_DB))
         try:
