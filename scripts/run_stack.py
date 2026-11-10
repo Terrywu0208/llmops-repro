@@ -84,16 +84,38 @@ def save_pids(pids: dict) -> None:
     PIDFILE.write_text(json.dumps(pids, indent=2))
 
 
+def pid_alive(pid: int) -> bool:
+    """True only for a genuinely running process.
+
+    os.kill(pid, 0) also succeeds for ZOMBIE (defunct) processes, which
+    once made start_kafka() skip launching a dead broker and wait
+    forever (issue #14 rebuild hardening; lesson recorded 2026-11-09).
+    A zombie's parent never reaps it in this sandbox, so check the
+    /proc state field as well.
+    """
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        state = stat.rsplit(")", 1)[1].split()[0]
+        return state != "Z"
+    except Exception:  # noqa: BLE001 - /proc gone => treat as dead
+        return False
+
+
 def start_bg(name: str, cmd: list[str], env: dict | None = None,
              cwd: Path | None = None) -> int:
     pids = load_pids()
     if name in pids:
-        try:
-            os.kill(pids[name], 0)
+        if pid_alive(pids[name]):
             print(f"[skip] {name} already running (pid {pids[name]})")
             return pids[name]
-        except OSError:
-            pass
+        print(f"[stale] {name} pid {pids[name]} is dead/zombie; "
+              "dropping stale entry")
+        del pids[name]
+        save_pids(pids)
     log = open(LOGS / f"{name}.log", "ab")
     proc = subprocess.Popen(
         cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -225,12 +247,18 @@ def start_mlflow() -> None:
         print("[skip] mlflow already up")
         return
     (ROOT / "data" / "mlflow-artifacts").mkdir(parents=True, exist_ok=True)
+    # Slim mode is mandatory on this host: MLflow 3.x otherwise spawns
+    # ~10 huey job consumers (~2.4 GB RSS) that starve the vLLM engine
+    # (measured 2026-11-08). With these two flags the server is ~200 MB.
+    mlflow_env = env_with_java()
+    mlflow_env["MLFLOW_SERVER_ENABLE_JOB_EXECUTION"] = "false"
+    mlflow_env["MLFLOW_SERVER_JOB_ENABLE_PERIODIC_TASKS"] = "false"
     start_bg("mlflow", [
         PY, "-m", "mlflow", "server",
         "--backend-store-uri", f"sqlite:///{ROOT}/data/mlflow.db",
         "--default-artifact-root", str(ROOT / "data" / "mlflow-artifacts"),
         "--host", "127.0.0.1", "--port", "5000",
-    ])
+    ], env=mlflow_env)
     wait_port("mlflow", PORTS["mlflow"], 90)
 
 
@@ -267,31 +295,67 @@ def start_ray_head() -> None:
     print("[timeout] ray head GCS not up; see logs/ray_head.log")
 
 
-def start_app_services() -> None:
+# Serving profile for the issue #19 model upgrade: Qwen2.5-1.5B W8A8
+# through the in-process engine (see evidence/issue19_model_upgrade.json
+# and REBUILD.md). This is the ONLY configuration of the 1.5B model that
+# fits this host's ~6.4 GB shared memory limit.
+QWEN_CONSUMER_ENV = {
+    "LLMOPS_DTYPE": "bfloat16",
+    "LLMOPS_PREFIX_CACHING": "1",
+    "LLMOPS_KV_MB": "128",
+    "LLMOPS_MAX_NUM_SEQS": "4",
+    "LLMOPS_MAX_NUM_BATCHED_TOKENS": "512",
+    "LLMOPS_MAX_MODEL_LEN": "2048",
+    "LLMOPS_EXECUTOR_BACKEND": "uni",
+    "LLMOPS_ENGINE_MODE": "inproc",
+    "OMP_NUM_THREADS": "2",
+    "MKL_NUM_THREADS": "2",
+}
+QWEN_HF_BASE = ROOT / "models" / "qwen2.5-1.5b-instruct"
+
+
+def start_app_services(profile: str = "smollm2") -> None:
     start_ray_head()
     shim = ROOT / "infra" / "ipv6_shim.so"
+    consumer_env = {"LD_PRELOAD": str(shim), "RAY_AUTH_MODE": "disabled",
+                    "RAY_ADDRESS": "127.0.0.1:26379"}
+    retrain_env = None
+    if profile == "qwen":
+        base_env = dict(os.environ)
+        base_env.update(consumer_env)
+        base_env.update(QWEN_CONSUMER_ENV)
+        consumer_env = base_env
+        retrain_env = dict(os.environ)
+        retrain_env["LLMOPS_HF_BASE"] = str(QWEN_HF_BASE)
     start_bg("consumer", [PY, str(ROOT / "app" / "consumer.py")],
-             env={"LD_PRELOAD": str(shim), "RAY_AUTH_MODE": "disabled",
-                  "RAY_ADDRESS": "127.0.0.1:26379"})
-    wait_port("consumer-metrics", PORTS["consumer-metrics"], 180)
+             env=consumer_env)
+    wait_port("consumer-metrics", PORTS["consumer-metrics"], 600)
     start_bg("gateway", [PY, "-m", "uvicorn", "app.gateway:app",
                          "--host", "127.0.0.1", "--port", "8000"])
     wait_port("gateway", PORTS["gateway"], 60)
-    start_bg("autoscaler", [PY, str(ROOT / "app" / "autoscaler.py")])
-    start_bg("retrain_worker", [PY, str(ROOT / "app" / "retrain_worker.py")])
+    if profile != "qwen":
+        # The autoscaler stays off for the 1.5B profile: the engine
+        # already sits at the host memory edge (issue #19).
+        start_bg("autoscaler", [PY, str(ROOT / "app" / "autoscaler.py")])
+    start_bg("retrain_worker", [PY, str(ROOT / "app" / "retrain_worker.py")],
+             env=retrain_env)
 
 
 # --------------------------------------------------------------------------
-def cmd_start() -> None:
+def cmd_start(profile: str = "smollm2") -> None:
     start_prometheus()
     start_jaeger()
     start_grafana()
     start_kafka()
     create_topics()
     start_mlflow()
-    build_model_if_missing()
-    register_model()
-    start_app_services()
+    if profile == "qwen":
+        print("[qwen] models come from scripts/bootstrap.sh; "
+              "skipping tiny-model build and SmolLM2 registration")
+    else:
+        build_model_if_missing()
+        register_model()
+    start_app_services(profile)
     cmd_status()
 
 
@@ -323,4 +387,10 @@ def cmd_stop() -> None:
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "start"
-    {"start": cmd_start, "status": cmd_status, "stop": cmd_stop}[cmd]()
+    if cmd == "start":
+        profile = "qwen" if "--profile" in sys.argv and \
+            sys.argv[sys.argv.index("--profile") + 1] == "qwen" \
+            else "smollm2"
+        cmd_start(profile)
+    else:
+        {"status": cmd_status, "stop": cmd_stop}[cmd]()

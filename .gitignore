@@ -1,5 +1,6 @@
 # --- runtime state & data (never versioned) ---
 .venv/
+.venv-quant/
 data/
 logs/
 tmp/

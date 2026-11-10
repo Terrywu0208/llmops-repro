@@ -1,0 +1,61 @@
+{
+  "bootstrap": {
+    "script": "scripts/bootstrap.sh (idempotent, set -euo pipefail)",
+    "steps": [
+      "preflight (python >= 3.12, gcc, curl)",
+      "serving venv create + pinned install + torch/vllm pin assertions",
+      "quant venv create from requirements-quant.txt (--skip-quant-venv to bypass)",
+      "pinned infra tarballs with resumable curl: Temurin JRE 17, Kafka 3.8.1, Grafana 11.4.0, Prometheus 3.1.0, Jaeger 1.65.0",
+      "IPv6 loopback shim build (gcc, atomic rename into place so a running stack's mapped pages are never overwritten)",
+      "model downloads via scripts/download_model.py (resumable, retried) + W8A8 artifact via scripts/quantize_model.py + data/active_model.txt default",
+      "verify: pytest tests/ -q"
+    ],
+    "tests_run": [
+      {
+        "command": "mv infra/ipv6_shim.so aside; bash scripts/bootstrap.sh --skip-quant-venv",
+        "name": "idempotent pass with shim deleted",
+        "result": "shim rebuilt from infra/ipv6_shim.c; every other step reported [skip]; 15/15 unit tests passed; 26 s"
+      },
+      {
+        "command": "bash scripts/bootstrap.sh",
+        "name": "full run (quant venv creation)",
+        "result": ".venv-quant created and populated (llmcompressor import check OK); all other steps [skip]; 15/15 unit tests passed"
+      }
+    ]
+  },
+  "docker_path": {
+    "files": [
+      "Dockerfile",
+      "compose.yaml"
+    ],
+    "notes": "app image built from the same requirements.txt and install order; Kafka/Prometheus/Grafana/Jaeger use official pinned images; the Ray head runs inside the consumer container because the consumer expects it on 127.0.0.1:26379",
+    "status": "statically validated (compose YAML parses; mirrors the native topology service-for-service). This sandbox has no Docker daemon, so the compose path is not executed here; the native bootstrap path is the one exercised end-to-end."
+  },
+  "issue": 14,
+  "quant_venv": {
+    "built_by": "scripts/bootstrap.sh (full run, 2026-11-09 evening)",
+    "end_to_end_note": "scripts/quantize_model.py is the promoted, env-parameterized version of the tmp script that produced both real W8A8 artifacts during issue #19. The from-.venv-quant end-to-end run was completed in the next stack-down window (2026-11-09 18:45 PST, during issue #16 setup): SmolLM2-135M W8A8 quantization run entirely from .venv-quant produced a valid artifact (166,752,671 bytes, model.safetensors + patched config + recipe.yaml), proving the isolated toolchain is functional, not just installed.",
+    "isolation_verified": "serving .venv still imports torch 2.14.0+cpu / vllm 0.33.0 after the quant venv build; the mutation that broke serving during issue #19 can no longer reach it",
+    "path": ".venv-quant",
+    "resolved": {
+      "compressed-tensors": "0.20.1",
+      "llmcompressor": "0.15.0",
+      "torch": "2.14.1+cpu (from the PyTorch CPU index, inside llmcompressor's <=2.14.1 cap)",
+      "transformers": "5.21.0"
+    },
+    "size": "1.5 GB"
+  },
+  "readme": "README Quickstart now leads with the bootstrap one-command rebuild and links REBUILD.md",
+  "requirement_trio": {
+    "requirements-lock.txt": "pip freeze of the exact verified environment (253 entries), regenerated after the issue #19 torch repair; local-file URLs patched back to pins torch==2.14.0+cpu / vllm==0.33.0+cpu",
+    "requirements-quant.txt": "llmcompressor==0.15.0 + compressed-tensors==0.20.1 for the isolated quant venv only",
+    "requirements.txt": "curated direct-dependency pins for the serving/app stack, with the install order documented in its header (torch/vLLM from the PyTorch CPU wheel index, llama-cpp-python from the author's prebuilt CPU wheel index, quant toolchain deliberately excluded)"
+  },
+  "run_stack_hardening": {
+    "mlflow_slim_mode": "run_stack start_mlflow now sets MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false and MLFLOW_SERVER_JOB_ENABLE_PERIODIC_TASKS=false (default MLflow 3.x spawns ~10 huey consumers, ~2.4 GB, which starved the engine in Phase 2)",
+    "qwen_profile": "scripts/run_stack.py start --profile qwen launches the issue #19 serving configuration (in-process engine, executor uni, KV 128 MB, prefix caching, autoscaler off, retrain worker with LLMOPS_HF_BASE=qwen bf16 dir) and skips the SmolLM2 tiny-model build/registration",
+    "zombie_pid_fix": "start_bg now verifies liveness via /proc/<pid>/stat state != 'Z' (pid_alive); a zombie kafka pid in logs/pids.json previously made start_kafka silently no-op and wait forever"
+  },
+  "runbook": "REBUILD.md: one-command rebuild, per-step explanation table, launch commands for both profiles, gateway smoke test, and a troubleshooting section covering the zombie-pid trap, the ZooKeeper ephemeral-node window, the engine OOM choreography, MLflow slim mode, and the torch pin boundary",
+  "title": "Reproducible rebuild package: dependency locking, isolated quant venv, one-command bootstrap, Docker path, REBUILD runbook"
+}

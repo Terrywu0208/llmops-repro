@@ -97,6 +97,11 @@ MIN_ACTORS = 1
 MAX_ACTORS = 2
 MAX_INFLIGHT = 32           # admission control: max concurrent generations
 MAX_ATTEMPTS = 3            # 1 initial try + up to 2 requeues
+# Issue #15: reliability trio — per-generation timeout, graceful drain
+# bound, and the dead-letter topic for terminally failed requests.
+GEN_TIMEOUT_S = float(os.environ.get("LLMOPS_GEN_TIMEOUT_S", "300"))
+DRAIN_TIMEOUT_S = float(os.environ.get("LLMOPS_DRAIN_TIMEOUT_S", "60"))
+DLQ_TOPIC = "inference.dlq"
 FILE_WATCH_INTERVAL_S = 1.0
 
 ENGINE_CFG = {
@@ -105,8 +110,28 @@ ENGINE_CFG = {
     "max_model_len": int(os.environ.get("LLMOPS_MAX_MODEL_LEN", "0")),
     "kv_mb": int(os.environ.get("LLMOPS_KV_MB", "256")),
     "max_num_seqs": int(os.environ.get("LLMOPS_MAX_NUM_SEQS", "8")),
+    "max_num_batched_tokens": int(
+        os.environ.get("LLMOPS_MAX_NUM_BATCHED_TOKENS", "0")),
     "speculative": os.environ.get("LLMOPS_SPECULATIVE", ""),
     "debug_timing": os.environ.get("LLMOPS_STREAM_DEBUG") == "1",
+    # Issue #19: vLLM executor backend. "uni" (UniProcExecutor) runs the
+    # model in-process: no separate Worker process, so no fork+copy of the
+    # loaded weights and no peak double-count of the model in RAM. On this
+    # host the multiproc Worker's post-load profiling transient pushes
+    # total RSS past the cgroup limit and the worker is OOM-killed before
+    # READY (evidence: issue19_model_upgrade.json). Default stays "mp"
+    # (vLLM default) for normal hosts.
+    "executor_backend": os.environ.get("LLMOPS_EXECUTOR_BACKEND", "mp"),
+    # Issue #19: engine transport. "async" = AsyncLLM (vLLM runs the
+    # EngineCore in a separate process and the executor's model Worker
+    # in yet another: three copies of engine state, and on this host the
+    # Worker is OOM-killed during the post-load profiling transient).
+    # "inproc" = synchronous LLMEngine driven on a background thread of
+    # the actor itself: EngineCore + UniProcExecutor run the model in
+    # THIS process, so the engine exists exactly once in RAM. The
+    # continuous-batching semantics are identical (same scheduler,
+    # same OutputProcessor); only the process topology changes.
+    "engine_mode": os.environ.get("LLMOPS_ENGINE_MODE", "async"),
 }
 
 RESULTS_SCHEMA = """
@@ -215,6 +240,13 @@ def _extract_context(headers: Optional[dict]) -> Any:
 # --------------------------------------------------------------------------
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
+from app.canary_policy import (  # noqa: E402
+    CanaryConfig,
+    CohortStats,
+    cohort_for,
+    evaluate_canary,
+)
+
 QUEUE_DEPTH = Gauge("inference_queue_depth", "Requests waiting in the in-memory queue")
 BATCH_SIZE = Histogram(
     "inference_batch_size",
@@ -261,6 +293,27 @@ RETRIES = Counter(
 )
 ACTORS = Gauge("inference_actors", "Number of live Ray inference actors")
 INFLIGHT = Gauge("inference_inflight", "Requests dispatched but not yet finished")
+DLQ_PUBLISHED = Counter(
+    "inference_dlq_total", "Requests quarantined to the dead-letter topic (issue #15)")
+GEN_TIMEOUTS = Counter(
+    "inference_generation_timeouts_total",
+    "Generations cut by the per-generation timeout (issue #15)")
+COHORT_REQUESTS = Counter(
+    "inference_cohort_requests_total",
+    "Terminal request outcomes by serving cohort (issue #16)",
+    ["cohort", "outcome"])
+COHORT_LATENCY = Histogram(
+    "inference_cohort_latency_seconds",
+    "End-to-end request latency by serving cohort (issue #16)",
+    ["cohort"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120))
+CANARY_ACTIVE = Gauge(
+    "inference_canary_active",
+    "1 while a canary rollout is being evaluated (issue #16)")
+CANARY_DECISIONS = Counter(
+    "inference_canary_decisions_total",
+    "Canary rollout decisions (issue #16)",
+    ["decision", "reason"])
 CPU_PERCENT = Gauge("cpu_percent", "Host CPU utilisation percent (psutil)")
 MEMORY_PERCENT = Gauge("memory_percent", "Host memory utilisation percent (psutil)")
 DRIFT_SCORE = Gauge("inference_drift_score", "Latest Evidently drift score (0..1)")
@@ -281,6 +334,15 @@ class InferenceActor:
         self._llm = None
         self._tokenizer = None
         self._engine_lock = asyncio.Lock()
+        # Issue #19 in-process engine state (engine_mode == "inproc"):
+        # the sync LLMEngine lives on a dedicated driver thread; request
+        # outputs are handed back to the event loop through per-request
+        # asyncio queues. _inflight holds the ids currently added to the
+        # engine so the driver loop knows when to keep stepping.
+        self._engine_thread: Any = None
+        self._sync_queues: dict[str, asyncio.Queue] = {}
+        self._inflight: set[str] = set()
+        self._aborted: set[str] = set()
 
     def _model_max_len(self) -> int:
         if self._cfg.get("max_model_len"):
@@ -308,12 +370,6 @@ class InferenceActor:
             if self._llm is not None:
                 return
             os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
-            # AsyncLLM.from_engine_args reads async-only fields (e.g.
-            # enable_log_requests) that exist on AsyncEngineArgs, not
-            # on the plain EngineArgs used by the offline LLM class.
-            from vllm.engine.arg_utils import AsyncEngineArgs
-            from vllm.v1.engine.async_llm import AsyncLLM
-
             extra: dict = {}
             if self._cfg.get("speculative") == "ngram":
                 # Phase-4 station 15: ngram (prompt-lookup) speculative
@@ -326,7 +382,19 @@ class InferenceActor:
                     "prompt_lookup_max": 4,
                     "prompt_lookup_min": 2,
                 }
-            args = AsyncEngineArgs(
+            if self._cfg.get("executor_backend") == "uni":
+                # Issue #19: single-process executor (see ENGINE_CFG).
+                extra["distributed_executor_backend"] = "uni"
+            if int(self._cfg.get("max_num_batched_tokens", 0)) > 0:
+                # Issue #19: cap the scheduling batch (vLLM default
+                # here was 2048 scheduled tokens). The post-load
+                # memory-profiling run at 2048 tokens for a 1.5B model
+                # spikes past this host's RAM and the vLLM worker dies
+                # after loading weights, before serving anything;
+                # capping the batch shrinks the profiling transient.
+                extra["max_num_batched_tokens"] = int(
+                    self._cfg["max_num_batched_tokens"])
+            common = dict(
                 model=self._model_path,
                 enforce_eager=True,
                 max_model_len=self._model_max_len(),
@@ -336,29 +404,145 @@ class InferenceActor:
                 enable_prefix_caching=bool(self._cfg.get("prefix_caching", False)),
                 **extra,
             )
-            # Retry: vLLM 0.33's EngineCore handshake can fail
-            # spuriously under host contention (10 s READY window).
-            last_exc: Exception | None = None
-            for attempt in range(3):
+            if self._cfg.get("engine_mode") == "inproc":
+                # Issue #19: build the synchronous LLMEngine in THIS
+                # process (EngineCore + executor in-process when
+                # VLLM_ENABLE_V1_MULTIPROCESSING=0) and drive it from a
+                # background thread. Plain EngineArgs is right here:
+                # AsyncEngineArgs only matters for AsyncLLM.
+                from vllm.engine.arg_utils import EngineArgs
+                from vllm.v1.engine.llm_engine import LLMEngine
+
+                os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
                 try:
-                    self._llm = AsyncLLM.from_engine_args(args)
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
-                    print(
-                        f"[actor] engine start attempt {attempt + 1} failed: "
-                        f"{type(exc).__name__}: {exc}; retrying",
-                        flush=True,
-                    )
-                    await asyncio.sleep(5)
+                    self._llm = LLMEngine.from_engine_args(EngineArgs(**common))
+                finally:
+                    os.environ.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
+                self._start_engine_driver()
             else:
-                raise RuntimeError(f"engine failed to start: {last_exc}")
+                # AsyncLLM.from_engine_args reads async-only fields
+                # (e.g. enable_log_requests) that exist on
+                # AsyncEngineArgs, not on the plain EngineArgs used by
+                # the offline LLM class.
+                from vllm.engine.arg_utils import AsyncEngineArgs
+                from vllm.v1.engine.async_llm import AsyncLLM
+
+                args = AsyncEngineArgs(**common)
+                # Retry: vLLM 0.33's EngineCore handshake can fail
+                # spuriously under host contention (10 s READY window).
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        self._llm = AsyncLLM.from_engine_args(args)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        print(
+                            f"[actor] engine start attempt {attempt + 1} failed: "
+                            f"{type(exc).__name__}: {exc}; retrying",
+                            flush=True,
+                        )
+                        await asyncio.sleep(5)
+                else:
+                    raise RuntimeError(f"engine failed to start: {last_exc}")
             try:
                 from transformers import AutoTokenizer
 
                 self._tokenizer = AutoTokenizer.from_pretrained(self._model_path)
             except Exception:  # noqa: BLE001
                 self._tokenizer = None
+
+    # -- Issue #19: in-process engine driver ------------------------------
+    # The sync LLMEngine's step() both advances the scheduler AND returns
+    # that step's per-request outputs, so a single driver thread owns the
+    # engine: generate coroutines register a queue per request, the
+    # driver steps while any request is in flight and fans each output
+    # out to its queue via call_soon_threadsafe.
+    def _start_engine_driver(self) -> None:
+        import threading
+
+        loop = asyncio.get_running_loop()
+
+        def _deliver(request_id: str, payload: Any) -> None:
+            queue = self._sync_queues.get(request_id)
+            if queue is not None:
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, payload)
+                except RuntimeError:
+                    pass  # loop closed during shutdown
+
+        def _drive() -> None:
+            llm = self._llm
+            while True:
+                if not self._inflight:
+                    time.sleep(0.01)
+                    continue
+                try:
+                    outputs = llm.step()
+                except Exception as exc:  # noqa: BLE001
+                    for rid in list(self._inflight):
+                        _deliver(rid, exc)
+                        self._inflight.discard(rid)
+                    continue
+                for out in outputs:
+                    rid = getattr(out, "request_id", None)
+                    if rid is None:
+                        continue
+                    _deliver(rid, out)
+                    if getattr(out, "finished", False):
+                        self._inflight.discard(rid)
+
+        self._engine_thread = threading.Thread(
+            target=_drive, name="llmops-engine-driver", daemon=True
+        )
+        self._engine_thread.start()
+
+    async def _generate_inproc(self, request_id: str, prompt: str, params: Any):
+        """Async-generator mirror of AsyncLLM.generate() for the
+        in-process engine: registers the request, then yields each
+        RequestOutput the driver thread produces for it."""
+        queue: asyncio.Queue = asyncio.Queue()
+        self._sync_queues[request_id] = queue
+        self._inflight.add(request_id)
+        try:
+            await asyncio.to_thread(
+                self._llm.add_request, request_id, prompt, params
+            )
+            while True:
+                out = await queue.get()
+                if isinstance(out, Exception):
+                    raise out
+                yield out
+                if getattr(out, "finished", False):
+                    break
+        finally:
+            self._sync_queues.pop(request_id, None)
+            self._inflight.discard(request_id)
+            if request_id in self._aborted:
+                self._aborted.discard(request_id)
+                try:
+                    await asyncio.to_thread(
+                        self._llm.abort_request, [request_id]
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def _abort_engine(self, request_id: str) -> None:
+        if self._cfg.get("engine_mode") == "inproc":
+            # Mark first: _generate_inproc's finally performs the real
+            # abort on the driver side; if the generator already exited,
+            # abort directly here.
+            self._aborted.add(request_id)
+            queue = self._sync_queues.get(request_id)
+            if queue is None:
+                self._aborted.discard(request_id)
+                await asyncio.to_thread(self._llm.abort_request, [request_id])
+            else:
+                queue.put_nowait(RuntimeError("aborted"))
+            return
+        result = self._llm.abort(request_id)
+        if asyncio.iscoroutine(result):
+            await result
 
     def _format_prompt(self, prompt: str) -> str:
         tok = self._tokenizer
@@ -401,9 +585,7 @@ class InferenceActor:
         if self._llm is None:
             return False
         try:
-            result = self._llm.abort(request_id)
-            if asyncio.iscoroutine(result):
-                await result
+            await self._abort_engine(request_id)
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -439,7 +621,11 @@ class InferenceActor:
         # cadence hop by hop.
         delta_ts_ms: list[float] = []
         consumer_gone = False
-        async for out in self._llm.generate(formatted, params, request_id):
+        if self._cfg.get("engine_mode") == "inproc":
+            stream = self._generate_inproc(request_id, formatted, params)
+        else:
+            stream = self._llm.generate(formatted, params, request_id)
+        async for out in stream:
             if not out.outputs:
                 continue
             delta = out.outputs[0].text
@@ -470,7 +656,7 @@ class InferenceActor:
                     break
         if consumer_gone:
             try:
-                await self._llm.abort(request_id)
+                await self._abort_engine(request_id)
             except Exception:  # noqa: BLE001
                 pass
         finished = time.perf_counter()
@@ -567,7 +753,13 @@ def _spawn_warm_actor():
 def scale_pool(n: int) -> int:
     global _pool_model_path
     n = max(MIN_ACTORS, min(MAX_ACTORS, int(n)))
-    model_path = current_model_path()
+    # Issue #16: while a canary is being evaluated, active_model.txt
+    # already names the CANDIDATE; scaling the stable pool must keep
+    # building actors for the incumbent it is actually serving.
+    if _canary_state in ("warming", "active"):
+        model_path = _pool_model_path
+    else:
+        model_path = current_model_path()
     with _pool_lock:
         if not _pool:
             _pool_model_path = model_path
@@ -627,11 +819,19 @@ def pick_actor():
 
 def replace_actor(dead) -> None:
     with _pool_lock:
-        if dead not in _pool:
+        if dead in _canary_pool:
+            # Issue #16: a dead canary actor is replaced inside the
+            # canary pool, with the candidate model — never from the
+            # stable pool's path.
+            replacement = InferenceActor.remote(_canary_candidate,
+                                                ENGINE_CFG)
+            _canary_pool[_canary_pool.index(dead)] = replacement
+        elif dead in _pool:
+            replacement = _new_actor()
+            _pool[_pool.index(dead)] = replacement
+            ACTORS.set(len(_pool))
+        else:
             return
-        replacement = _new_actor()
-        _pool[_pool.index(dead)] = replacement
-        ACTORS.set(len(_pool))
     try:
         ray.kill(dead)
     except Exception:  # noqa: BLE001
@@ -654,6 +854,186 @@ def replace_actor(dead) -> None:
 
     threading.Thread(target=_warm, name="actor-warmup", daemon=True).start()
     print("[consumer] replaced dead-engine actor", flush=True)
+
+
+# --------------------------------------------------------------------------
+# Issue #16: canary promotion
+#
+# Until now a retrain promotion swapped the whole pool at once
+# (rebuild_pool on the reload flag): if the new model was bad in a way
+# the offline gate missed, 100% of traffic hit it until a human rolled
+# back. With LLMOPS_CANARY_PERCENT > 0, a reload instead starts a
+# canary: one actor serving the candidate takes a stable crc32 slice of
+# request_ids while the incumbent pool keeps the rest. Terminal
+# outcomes per cohort feed app/canary_policy.evaluate_canary; the
+# canary controller (a consumer thread) then promotes (rebuilds the
+# stable pool onto the candidate) or rolls back (kills the canary and
+# restores active_model.txt to the incumbent) automatically.
+#
+# Ownership note: during a canary, data/active_model.txt names the
+# CANDIDATE (the retrain worker wrote it). The stable pool's incumbent
+# is _pool_model_path. On rollback the consumer restores the file; on
+# promote it already names the right model.
+#
+# Memory note: a canary means one extra engine. On this host that is
+# only feasible for the 135M profile — two 1.5B engines do not fit in
+# ~6.4 GB — so the live verification uses the SmolLM2 pair; the code
+# path itself is model-agnostic.
+# --------------------------------------------------------------------------
+CANARY_CFG = CanaryConfig(
+    percent=int(os.environ.get("LLMOPS_CANARY_PERCENT", "0")),
+    min_samples=int(os.environ.get("LLMOPS_CANARY_MIN_SAMPLES", "20")),
+    max_error_delta=float(os.environ.get(
+        "LLMOPS_CANARY_MAX_ERROR_DELTA", "0.10")),
+    max_p95_ratio=float(os.environ.get("LLMOPS_CANARY_MAX_P95_RATIO", "2.0")),
+)
+CANARY_STATE_FILE = DATA_DIR / "canary_state.json"
+CANARY_ABORT_FILE = DATA_DIR / "canary_abort.flag"
+
+_canary_lock = threading.Lock()
+_canary_pool: list = []
+_canary_rr_index = 0
+_canary_state = "idle"  # idle | warming | active
+_canary_candidate = ""
+_canary_incumbent = ""
+_canary_started_at = 0.0
+_canary_stats = {"stable": CohortStats(), "canary": CohortStats()}
+
+
+def pick_canary_actor():
+    global _canary_rr_index
+    with _pool_lock:
+        if not _canary_pool:
+            return None
+        actor = _canary_pool[_canary_rr_index % len(_canary_pool)]
+        _canary_rr_index += 1
+        return actor
+
+
+def _pick_for(request_id: str):
+    """Route one request: (actor, cohort, served_model_path)."""
+    if _canary_state == "active" and CANARY_CFG.percent > 0 and \
+            cohort_for(request_id, CANARY_CFG.percent) == "canary":
+        actor = pick_canary_actor()
+        if actor is not None:
+            return actor, "canary", _canary_candidate
+    return pick_actor(), "stable", _pool_model_path
+
+
+def _write_canary_state(**extra: Any) -> None:
+    payload = {
+        "state": _canary_state,
+        "candidate": _canary_candidate,
+        "incumbent": _canary_incumbent,
+        "percent": CANARY_CFG.percent,
+        "started_at": _canary_started_at,
+        "stats": {k: v.snapshot() for k, v in _canary_stats.items()},
+    }
+    payload.update(extra)
+    try:
+        CANARY_STATE_FILE.write_text(json.dumps(payload, indent=2),
+                                     encoding="utf-8")
+    except OSError:
+        pass
+
+
+def start_canary(candidate: str) -> bool:
+    """Begin a canary rollout for `candidate`; False if one is running."""
+    global _canary_state, _canary_candidate, _canary_incumbent
+    global _canary_started_at, _canary_stats
+    with _canary_lock:
+        if _canary_state != "idle":
+            return False
+        _canary_state = "warming"
+        _canary_candidate = candidate
+        _canary_incumbent = _pool_model_path
+        _canary_started_at = time.time()
+        _canary_stats = {"stable": CohortStats(), "canary": CohortStats()}
+    CANARY_ACTIVE.set(1)
+    _write_canary_state()
+    print(
+        f"[consumer] canary warming: candidate={candidate} "
+        f"incumbent={_canary_incumbent} percent={CANARY_CFG.percent}",
+        flush=True,
+    )
+    threading.Thread(target=_warm_canary, args=(candidate,),
+                     name="canary-warmup", daemon=True).start()
+    return True
+
+
+def _warm_canary(candidate: str) -> None:
+    global _canary_state
+    actor = InferenceActor.remote(candidate, ENGINE_CFG)
+    try:
+        info = ray.get(actor.warmup.remote(),
+                       timeout=ENGINE_WARMUP_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - candidate cannot serve at all
+        try:
+            ray.kill(actor)
+        except Exception:  # noqa: BLE001
+            pass
+        print(
+            f"[consumer] canary warmup FAILED ({type(exc).__name__}: "
+            f"{exc}); rolling back before any traffic was routed",
+            flush=True,
+        )
+        _canary_decide("rolled_back", f"warmup_failed:{type(exc).__name__}")
+        return
+    with _canary_lock:
+        _canary_pool.append(actor)
+        _canary_state = "active"
+    print(
+        f"[consumer] canary active: {candidate} warmed in "
+        f"{info.get('warmup_seconds')}s; routing "
+        f"{CANARY_CFG.percent}% of request_ids to it",
+        flush=True,
+    )
+    _write_canary_state()
+
+
+def _canary_decide(decision: str, reason: str) -> None:
+    """Promote or roll back the running canary; no-op when idle."""
+    global _canary_state
+    with _canary_lock:
+        if _canary_state == "idle":
+            return
+        candidate = _canary_candidate
+        incumbent = _canary_incumbent
+        canary_actors = list(_canary_pool)
+        _canary_pool.clear()
+        _canary_state = "idle"
+        stats = {k: v.snapshot() for k, v in _canary_stats.items()}
+    CANARY_ACTIVE.set(0)
+    CANARY_DECISIONS.labels(decision=decision,
+                            reason=reason.split(":")[0]).inc()
+    if decision == "promoted":
+        # active_model.txt already names the candidate; the zero-
+        # downtime rebuild moves the stable pool onto it while the old
+        # actors keep serving.
+        size = rebuild_pool()
+        print(
+            f"[consumer] canary PROMOTED: {candidate} now serves 100% "
+            f"({size} actor(s)); reason: {reason}",
+            flush=True,
+        )
+    else:
+        try:
+            ACTIVE_MODEL_FILE.write_text(incumbent, encoding="utf-8")
+        except OSError:
+            pass
+        print(
+            f"[consumer] canary ROLLED BACK: candidate {candidate} "
+            f"rejected ({reason}); incumbent {incumbent} restored as "
+            "active model",
+            flush=True,
+        )
+    for actor in canary_actors:
+        try:
+            ray.kill(actor)
+        except Exception:  # noqa: BLE001
+            pass
+    _write_canary_state(decision=decision, reason=reason,
+                        decided_at=time.time(), stats=stats)
 
 
 # --------------------------------------------------------------------------
@@ -771,26 +1151,193 @@ class OffsetTracker:
             self._committed_next[tp] = next_offset
 
 
+class _SignalChannel:
+    """Async-signal-safe hand-off from a C-level signal handler to a
+    Python watcher thread (issue #15 drain fix).
+
+    The C forwarding handler writes the signal number into an os.pipe;
+    a watcher thread reads it and performs the Python-level drain.
+    Writing to a pipe is async-signal-safe; running Python code inside
+    a signal callback is not (it deadlocks the interpreter).
+    """
+
+    def __init__(self) -> None:
+        self._r, self._w = os.pipe()
+        os.set_blocking(self._w, False)
+
+    def fire(self, signum: int) -> None:
+        try:
+            os.write(self._w, bytes([signum & 0xFF]))
+        except OSError:
+            pass
+
+    def get(self) -> Optional[int]:
+        data = os.read(self._r, 1)
+        if not data:
+            return None
+        return data[0]
+
+    def close(self) -> None:
+        try:
+            os.close(self._w)
+        except OSError:
+            pass
+
+
+# Issue #15 drain fix: Ray's bundled glog installs its own C-level
+# SIGTERM handler (its failure-signal handler) during ray.init, i.e.
+# AFTER any signal.signal() call made in main(), so a Python handler
+# registered by the app never runs — on SIGTERM the C handler prints
+# a stack dump and _exit()s immediately, and no graceful drain can
+# happen. Verified live: SIGTERM under load produced only the glog
+# dump ("*** SIGTERM received ... DumpSignalInfo") and 0/6 in-flight
+# requests finished. The fix CHAINS instead of replacing: after
+# ray.init, install a tiny C forwarding handler that (1) forwards to
+# the previously installed handler (Ray's) so its behavior/logging is
+# preserved, and (2) pokes the signal channel so a Python watcher
+# thread can run the drain. The ctypes callback only runs when the
+# previous handler returns normally; for SIGTERM, glog's handler
+# _exit()s, so a ctypes callback in the chain would never even be
+# reached from a Python-level signal handler — hence the C chain.
+_sig_channel: Optional[_SignalChannel] = None
+_C_SIG_KEEPALIVE: object = None  # keeps the ctypes callback alive
+_PREV_HANDLER = 0
+
+
+def _install_ray_signal_forwarding() -> None:
+    """Chain a forwarding handler in front of Ray's C signal handler.
+
+    Idempotent: safe to call again after actor creation in case the
+    handler was reinstalled.
+    """
+    global _C_SIG_KEEPALIVE, _PREV_HANDLER
+    import ctypes
+    import ctypes.util
+
+    if _sig_channel is None:
+        return
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+
+    class _SigInfo(ctypes.Structure):
+        _fields_ = [("_pad", ctypes.c_byte * 128)]
+
+    class _SigAction(ctypes.Structure):
+        _fields_ = [
+            ("sa_sigaction", ctypes.c_void_p),
+            ("sa_mask", ctypes.c_ulong * 16),
+            ("sa_flags", ctypes.c_int),
+            ("sa_restorer", ctypes.c_void_p),
+        ]
+
+    _handler_t = ctypes.CFUNCTYPE(
+        None, ctypes.c_int, ctypes.POINTER(_SigInfo), ctypes.c_void_p)
+    channel = _sig_channel
+
+    fired = {"done": False}
+
+    def _forward(signum, _info, _ctx):  # noqa: ANN001
+        # Fire exactly once. Ray's glog handler re-raises the signal
+        # after dumping, expecting the process to die; with this
+        # handler still installed, an unguarded chain re-enters and
+        # storms (measured: 994 chained invocations during one drain).
+        # The first invocation forwards (one dump) and pokes the
+        # channel; repeats are swallowed so the drain can proceed and
+        # the process exits through its normal shutdown path.
+        if fired["done"]:
+            return
+        fired["done"] = True
+        prev = _PREV_HANDLER
+        if prev > 1:
+            try:
+                _handler_t(prev)(signum, _info, _ctx)
+            except Exception:  # noqa: BLE001 - never raise in a handler
+                pass
+        channel.fire(signum)
+
+    callback = _handler_t(_forward)
+    callback_addr = ctypes.cast(callback, ctypes.c_void_p).value
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        current = _SigAction()
+        if libc.sigaction(signum, None, ctypes.byref(current)) != 0:
+            continue
+        prev = current.sa_sigaction or 0
+        if prev == callback_addr:
+            continue  # already installed
+        if prev > 1:
+            _PREV_HANDLER = prev
+        new = _SigAction()
+        new.sa_sigaction = callback_addr
+        new.sa_mask = (ctypes.c_ulong * 16)()
+        new.sa_flags = 0x00000004  # SA_SIGINFO
+        new.sa_restorer = None
+        libc.sigaction(signum, ctypes.byref(new), None)
+    # If the CFUNCTYPE object were garbage-collected, the installed C
+    # handler would dangle into freed memory. Keep it referenced.
+    _C_SIG_KEEPALIVE = callback
+
+
 class InferenceService:
     def __init__(self) -> None:
         self.work_queue: "queue.Queue[dict]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
         self.stop_event = threading.Event()
         self.producer: Optional[KafkaProducer] = None
         self.offset_tracker = OffsetTracker()
+        # Issue #15 drain state: when the drain started (signal time)
+        # and whether the dispatcher has fully wound down.
+        self._drain_started: Optional[float] = None
+        self._dispatcher_done = threading.Event()
+        self._dispatcher_thread: Optional[threading.Thread] = None
+        global _sig_channel
+        self._sigch = _SignalChannel()
+        _sig_channel = self._sigch
 
     # -- ingestion: Kafka -> bounded queue, manual offset commit --------
+    def _connect_kafka_consumer(self) -> KafkaConsumer:
+        # Issue #19: tolerate the broker being down at startup. On
+        # this RAM-tight host the engine build runs first and Kafka is
+        # deliberately started only after the consumer is warm;
+        # without a retry, this thread would die on
+        # NoBrokersAvailable and ingestion would never start.
+        deadline = time.time() + 600
+        while True:
+            try:
+                return KafkaConsumer(
+                    REQUESTS_TOPIC,
+                    bootstrap_servers=KAFKA_BOOTSTRAP,
+                    group_id=CONSUMER_GROUP,
+                    value_deserializer=lambda b: json.loads(b.decode("utf-8")),
+                    auto_offset_reset="latest",
+                    enable_auto_commit=False,
+                )
+            except Exception as exc:  # noqa: BLE001 - retry until deadline
+                if time.time() > deadline or self.stop_event.is_set():
+                    raise
+                print(
+                    f"[consumer] Kafka not reachable yet "
+                    f"({type(exc).__name__}); retrying in 5s",
+                    flush=True,
+                )
+                time.sleep(5)
+
     def kafka_pump(self) -> None:
-        consumer = KafkaConsumer(
-            REQUESTS_TOPIC,
-            bootstrap_servers=KAFKA_BOOTSTRAP,
-            group_id=CONSUMER_GROUP,
-            value_deserializer=lambda b: json.loads(b.decode("utf-8")),
-            auto_offset_reset="latest",
-            enable_auto_commit=False,
-        )
+        consumer = self._connect_kafka_consumer()
         try:
-            while not self.stop_event.is_set():
-                polled = consumer.poll(timeout_ms=1000)
+            while True:
+                draining = self.stop_event.is_set()
+                if draining:
+                    # Issue #15 drain: stop ingesting new messages but
+                    # keep running the commit pass below, so offsets of
+                    # generations the dispatcher is still finishing get
+                    # committed before this consumer closes.
+                    if self._dispatcher_done.is_set():
+                        break
+                    if self._drain_started is not None and (
+                        time.time() - self._drain_started > DRAIN_TIMEOUT_S + 5
+                    ):
+                        break
+                    polled = {}
+                else:
+                    polled = consumer.poll(timeout_ms=1000)
                 for _tp, messages in polled.items():
                     for message in messages:
                         if self.stop_event.is_set():
@@ -836,64 +1383,132 @@ class InferenceService:
                         self.offset_tracker.mark_committed(tp, next_offset)
                     except Exception:  # noqa: BLE001 - retry next pass
                         pass
+                if draining:
+                    time.sleep(0.2)
         finally:
             consumer.close()
 
     # -- dispatch: per-request -> Ray actor; finisher handles results ---
     def dispatcher(self) -> None:
         inflight: dict = {}  # ObjectRef -> (item, actor, dispatch_ts)
-        while not self.stop_event.is_set():
-            # Admit new work while there is capacity.
-            while len(inflight) < MAX_INFLIGHT:
-                try:
-                    item = self.work_queue.get_nowait()
-                except queue.Empty:
-                    break
-                actor = pick_actor()
-                if actor is None:
-                    try:
-                        self.work_queue.put_nowait(item)
-                    except queue.Full:
-                        pass
-                    break
-                item["_span"] = _start_span(
-                    "inference.generate",
-                    _extract_context(item.get("_trace_headers")),
-                )
-                ref = actor.generate_one.remote(
-                    item["request_id"],
-                    str(item.get("prompt", "")),
-                    int(item.get("max_tokens") or 128),
-                    None,
-                )
-                inflight[ref] = (item, actor, time.time())
-                self.work_queue.task_done()
-            QUEUE_DEPTH.set(self.work_queue.qsize())
-            INFLIGHT.set(len(inflight))
-            if not inflight:
-                self.stop_event.wait(0.05)
-                continue
-            done, _ = ray.wait(list(inflight.keys()), num_returns=1, timeout=0.1)
-            for ref in done:
-                item, actor, dispatch_ts = inflight.pop(ref)
-                self._finish(item, actor, dispatch_ts, ref)
-            INFLIGHT.set(len(inflight))
+        try:
+            while True:
+                stopping = self.stop_event.is_set()
+                if stopping:
+                    # Issue #15 graceful drain: stop admitting, keep
+                    # finishing in-flight generations until they are
+                    # done or the drain deadline passes. Anything left
+                    # past the deadline is uncommitted, so Kafka
+                    # redelivery covers it.
+                    if not inflight:
+                        break
+                    if self._drain_started is not None and (
+                        time.time() - self._drain_started > DRAIN_TIMEOUT_S
+                    ):
+                        print(
+                            f"[consumer] drain deadline "
+                            f"({DRAIN_TIMEOUT_S:.0f}s) reached with "
+                            f"{len(inflight)} generation(s) still in "
+                            "flight; abandoning them to Kafka redelivery",
+                            flush=True,
+                        )
+                        break
+                # Admit new work while there is capacity (never while
+                # draining).
+                if not stopping:
+                    while len(inflight) < MAX_INFLIGHT:
+                        try:
+                            item = self.work_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        actor, cohort, served_path = _pick_for(
+                            item["request_id"])
+                        if actor is None:
+                            try:
+                                self.work_queue.put_nowait(item)
+                            except queue.Full:
+                                pass
+                            break
+                        item["_cohort"] = cohort
+                        item["_served_model_path"] = served_path
+                        item["_span"] = _start_span(
+                            "inference.generate",
+                            _extract_context(item.get("_trace_headers")),
+                        )
+                        ref = actor.generate_one.remote(
+                            item["request_id"],
+                            str(item.get("prompt", "")),
+                            int(item.get("max_tokens") or 128),
+                            None,
+                        )
+                        inflight[ref] = (item, actor, time.time())
+                        self.work_queue.task_done()
+                QUEUE_DEPTH.set(self.work_queue.qsize())
+                INFLIGHT.set(len(inflight))
+                if not inflight:
+                    self.stop_event.wait(0.05)
+                    continue
+                done, _ = ray.wait(list(inflight.keys()), num_returns=1, timeout=0.1)
+                for ref in done:
+                    item, actor, dispatch_ts = inflight.pop(ref)
+                    self._finish(item, actor, dispatch_ts, ref)
+                # Issue #15: per-generation timeout sweep. A generation
+                # older than GEN_TIMEOUT_S is cut: abort the engine
+                # request (issue #9 machinery), free the slot, and route
+                # the request through the normal error path (retry,
+                # then DLQ) instead of letting it hold the slot forever.
+                now = time.time()
+                for ref, (t_item, t_actor, t_ts) in list(inflight.items()):
+                    if now - t_ts > GEN_TIMEOUT_S:
+                        inflight.pop(ref)
+                        GEN_TIMEOUTS.inc()
+                        print(
+                            f"[consumer] generation timeout: "
+                            f"{t_item['request_id']} exceeded "
+                            f"{GEN_TIMEOUT_S:.0f}s; aborting engine request",
+                            flush=True,
+                        )
+                        try:
+                            t_actor.abort_generate.remote(t_item["request_id"])
+                        except Exception:  # noqa: BLE001 - best effort
+                            pass
+                        t_item["_timed_out"] = True
+                        self._finish(t_item, t_actor, t_ts, ref)
+                INFLIGHT.set(len(inflight))
+        finally:
+            self._dispatcher_done.set()
 
     def _finish(self, item: dict, actor: Any, dispatch_ts: float, ref: Any) -> None:
         now = time.time()
         enqueued_at = float(item.get("enqueued_at", now))
         queue_wait_s = max(0.0, dispatch_ts - enqueued_at)
-        version = model_version_of(current_model_path())
+        # Issue #16 correctness fix: label the result with the model
+        # that actually served it (recorded at dispatch), not whatever
+        # active_model.txt happens to name now — during a canary or a
+        # zero-downtime reload those routinely differ.
+        version = model_version_of(
+            item.get("_served_model_path") or current_model_path())
         span = item.pop("_span", None) or _NullSpan()
-        try:
-            out = ray.get(ref)
-            status = "completed"
-            error_name = ""
-        except Exception as exc:  # noqa: BLE001 - record or retry, don't die
+        if item.pop("_timed_out", False):
+            # Issue #15: the dispatcher already aborted this generation
+            # after GEN_TIMEOUT_S; never ray.get the abandoned ref.
             out = {"text": "", "output_tokens": 0, "gen_seconds": 0.0,
                    "ttft_seconds": 0.0, "tpot_seconds": 0.0}
-            status = f"error:{type(exc).__name__}"
-            error_name = type(exc).__name__ + " " + str(exc)
+            status = "error:GenerationTimeout"
+            error_name = (
+                f"GenerationTimeout: exceeded {GEN_TIMEOUT_S:.0f}s; "
+                "engine request aborted and dispatcher slot freed"
+            )
+        else:
+            try:
+                out = ray.get(ref)
+                status = "completed"
+                error_name = ""
+            except Exception as exc:  # noqa: BLE001 - record or retry, don't die
+                out = {"text": "", "output_tokens": 0, "gen_seconds": 0.0,
+                       "ttft_seconds": 0.0, "tpot_seconds": 0.0}
+                status = f"error:{type(exc).__name__}"
+                error_name = type(exc).__name__ + " " + str(exc)
         if status != "completed":
             attempts = int(item.get("_attempts", 0)) + 1
             if "EngineDead" in error_name or "ActorDied" in error_name \
@@ -961,6 +1576,22 @@ class InferenceService:
             "ttft_ms": round(ttft_s * 1000.0, 3),
             "tpot_ms": round(tpot_s * 1000.0, 3),
         }
+        if status != "completed":
+            # Issue #15: this row is terminal (attempts exhausted, or
+            # the requeue failed) — quarantine the request to the DLQ
+            # with its failure metadata BEFORE the offset commit below
+            # is allowed to advance past it.
+            self._publish_dlq(item, status, error_name, attempts, version)
+        # Issue #16: cohort accounting happens exactly here — at the
+        # terminal outcome, once per request (retries returned above).
+        cohort = item.get("_cohort", "stable")
+        COHORT_REQUESTS.labels(
+            cohort=cohort,
+            outcome="completed" if status == "completed" else "error",
+        ).inc()
+        COHORT_LATENCY.labels(cohort=cohort).observe(latency_s)
+        if _canary_state in ("warming", "active"):
+            _canary_stats[cohort].record(status == "completed", latency_s)
         write_result(row)
         self._publish_result(row)
         # Issue #7: the result is now persisted, so this request's
@@ -981,6 +1612,38 @@ class InferenceService:
             return
         try:
             self.producer.send(RESULTS_TOPIC, row)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _publish_dlq(self, item: dict, status: str, error_name: str,
+                     attempts: int, version: str) -> None:
+        """Issue #15: dead-letter a terminally failed request.
+
+        The original payload plus failure metadata goes to
+        `inference.dlq` so a poison request can be inspected and
+        replayed later instead of vanishing into a log line.
+        """
+        if self.producer is None:
+            return
+        record = {
+            "request_id": item.get("request_id"),
+            "prompt": str(item.get("prompt", "")),
+            "max_tokens": int(item.get("max_tokens") or 128),
+            "attempts": attempts,
+            "last_status": status,
+            "last_error": error_name,
+            "model_version": version,
+            "failed_at": time.time(),
+            "dlq_reason": "attempts_exhausted",
+        }
+        try:
+            self.producer.send(DLQ_TOPIC, record)
+            DLQ_PUBLISHED.inc()
+            print(
+                f"[consumer] DLQ: {record['request_id']} after "
+                f"{attempts} attempt(s): {status}",
+                flush=True,
+            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -1199,17 +1862,46 @@ class InferenceService:
                 size = scale_pool(desired)
                 print(f"[consumer] pool scaled to {size} actor(s)", flush=True)
             if RELOAD_FLAG_FILE.exists():
-                size = rebuild_pool()
+                candidate = current_model_path()
                 try:
                     RELOAD_FLAG_FILE.unlink()
                 except OSError:
                     pass
-                print(
-                    f"[consumer] model reloaded: {current_model_path()} "
-                    f"({size} actor(s))",
-                    flush=True,
-                )
+                if CANARY_CFG.percent > 0 and _canary_state == "idle" \
+                        and candidate != _pool_model_path:
+                    # Issue #16: stage the promotion as a canary
+                    # instead of swapping the whole pool at once.
+                    start_canary(candidate)
+                else:
+                    size = rebuild_pool()
+                    print(
+                        f"[consumer] model reloaded: {candidate} "
+                        f"({size} actor(s))",
+                        flush=True,
+                    )
             self.stop_event.wait(FILE_WATCH_INTERVAL_S)
+
+    # -- issue #16: canary decision loop -----------------------------------
+    def canary_controller(self) -> None:
+        while not self.stop_event.is_set():
+            if _canary_state == "active":
+                if CANARY_ABORT_FILE.exists():
+                    try:
+                        CANARY_ABORT_FILE.unlink()
+                    except OSError:
+                        pass
+                    _canary_decide("rolled_back", "manual_abort")
+                else:
+                    decision, reason = evaluate_canary(
+                        _canary_stats["canary"], _canary_stats["stable"],
+                        CANARY_CFG)
+                    if decision == "promote":
+                        _canary_decide("promoted", reason)
+                    elif decision == "rollback":
+                        _canary_decide("rolled_back", reason)
+                    else:
+                        _write_canary_state()
+            self.stop_event.wait(5.0)
 
     # -- telemetry / drift loops ------------------------------------------
     def telemetry_loop(self) -> None:
@@ -1257,6 +1949,11 @@ class InferenceService:
         ray.init(address=os.environ.get("RAY_ADDRESS", "127.0.0.1:26379"),
                  ignore_reinit_error=True)
         scale_pool(1)
+        # Issue #15: ray.init above let Ray's bundled glog install its
+        # C-level SIGTERM handler over any Python handler; chain the
+        # forwarding handler in front of it so SIGTERM can actually
+        # reach the graceful-drain logic (see _SignalChannel notes).
+        _install_ray_signal_forwarding()
         print(
             f"[consumer] ready: model={current_model_path()} "
             f"kafka={KAFKA_BOOTSTRAP} metrics=:{METRICS_PORT} "
@@ -1264,19 +1961,38 @@ class InferenceService:
             flush=True,
         )
 
-        self.producer = KafkaProducer(
-            bootstrap_servers=KAFKA_BOOTSTRAP,
-            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-        )
+        # Issue #19: same broker-late tolerance as the pump — the
+        # results producer must not kill run() when Kafka is started
+        # after the (RAM-hungry) engine build.
+        producer_deadline = time.time() + 600
+        while True:
+            try:
+                self.producer = KafkaProducer(
+                    bootstrap_servers=KAFKA_BOOTSTRAP,
+                    value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 - retry until deadline
+                if time.time() > producer_deadline:
+                    raise
+                print(
+                    f"[consumer] Kafka producer not reachable yet "
+                    f"({type(exc).__name__}); retrying in 5s",
+                    flush=True,
+                )
+                time.sleep(5)
         self.start_stream_server()
 
         threads = [
             threading.Thread(target=self.kafka_pump, name="kafka-pump", daemon=True),
             threading.Thread(target=self.dispatcher, name="dispatcher", daemon=True),
             threading.Thread(target=self.file_watcher, name="file-watcher", daemon=True),
+            threading.Thread(target=self.canary_controller, name="canary-controller", daemon=True),
             threading.Thread(target=self.telemetry_loop, name="telemetry", daemon=True),
             threading.Thread(target=self.drift_loop, name="drift", daemon=True),
         ]
+        self._dispatcher_thread = threads[1]
+        _install_ray_signal_forwarding()  # re-assert (idempotent)
         for thread in threads:
             thread.start()
         try:
@@ -1286,7 +2002,16 @@ class InferenceService:
             self.shutdown()
 
     def shutdown(self) -> None:
+        if self._drain_started is None:
+            self._drain_started = time.time()
         self.stop_event.set()
+        self._sigch.close()  # wake + retire the signal watcher thread
+        # Issue #15 graceful drain: the dispatcher keeps finishing its
+        # in-flight generations and the pump keeps committing their
+        # offsets; wait for that wind-down (hard-bounded) BEFORE the
+        # producer is flushed/closed and Ray goes away.
+        if self._dispatcher_thread is not None:
+            self._dispatcher_thread.join(timeout=DRAIN_TIMEOUT_S + 30)
         if self.producer is not None:
             try:
                 self.producer.flush(timeout=5)
@@ -1303,12 +2028,25 @@ class InferenceService:
 def main() -> None:
     service = InferenceService()
 
-    def _handle_signal(signum, _frame):  # noqa: ANN001
-        print(f"[consumer] received signal {signum}, shutting down", flush=True)
-        service.stop_event.set()
+    def _watch_signals() -> None:
+        # Issue #15: Python-level signal handling cannot be trusted in
+        # a Ray process (Ray's glog C handler pre-empts it), so signals
+        # arrive here via the C forwarding handler + pipe instead.
+        while True:
+            signum = service._sigch.get()
+            if signum is None:
+                return
+            print(
+                f"[consumer] received signal {signum}; draining "
+                f"(up to {DRAIN_TIMEOUT_S:.0f}s) before shutdown",
+                flush=True,
+            )
+            if service._drain_started is None:
+                service._drain_started = time.time()
+            service.stop_event.set()
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    threading.Thread(
+        target=_watch_signals, name="signal-watcher", daemon=True).start()
     service.run()
 
 

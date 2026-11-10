@@ -1,0 +1,12 @@
+{"id": "capital-france", "type": "contains", "prompt": "What is the capital of France?", "expected": ["paris"], "max_new_tokens": 32}
+{"id": "capital-japan", "type": "contains", "prompt": "What is the capital of Japan?", "expected": ["tokyo"], "max_new_tokens": 32}
+{"id": "shakespeare", "type": "contains", "prompt": "Who wrote the play Romeo and Juliet?", "expected": ["shakespeare"], "max_new_tokens": 32}
+{"id": "arithmetic", "type": "contains", "prompt": "What is 17 + 25? Answer with just the number.", "expected": ["42"], "max_new_tokens": 16}
+{"id": "translate-spanish", "type": "contains", "prompt": "Translate 'good morning' into Spanish. Answer with just the translation.", "expected": ["buenos días", "buenos dias"], "max_new_tokens": 24}
+{"id": "photosynthesis-gas", "type": "contains", "prompt": "What gas do plants absorb from the air for photosynthesis?", "expected": ["carbon dioxide", "co2"], "max_new_tokens": 32}
+{"id": "gold-symbol", "type": "contains", "prompt": "What is the chemical symbol for gold? Answer with just the symbol.", "expected": ["au"], "max_new_tokens": 16}
+{"id": "primary-color", "type": "contains", "prompt": "Name one primary color. Answer with a single word.", "expected": ["red", "blue", "yellow"], "max_new_tokens": 16}
+{"id": "json-capital", "type": "json", "prompt": "Reply with a JSON object only, no other text. The object must have keys \"city\" and \"country\" and describe the capital of Germany.", "expected": {"city": "Berlin", "country": "Germany"}, "max_new_tokens": 64}
+{"id": "json-person", "type": "json", "prompt": "John is 30 years old and lives in Paris. Reply with a JSON object only, no other text, with keys \"age\" (a number) and \"city\".", "expected": {"age": 30, "city": "Paris"}, "max_new_tokens": 64}
+{"id": "count-seasons", "type": "count", "prompt": "List the four seasons, one per line, with no numbering and no extra text.", "expected_count": 4, "max_new_tokens": 64}
+{"id": "count-numbers", "type": "count", "prompt": "Write the numbers from 1 to 5, one per line, with no other text.", "expected_count": 5, "max_new_tokens": 48}

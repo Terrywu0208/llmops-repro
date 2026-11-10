@@ -1,0 +1,10 @@
+# Quantization toolchain — ISOLATED venv (.venv-quant) only.
+#
+# llmcompressor's dependency resolution upgrades torch (to a CUDA
+# build) and transformers (to 5.x) in whatever environment it is
+# installed into. That mutation is what produces the W8A8 serving
+# artifacts, but it must never touch the serving venv. Bootstrap
+# creates .venv-quant from this file; the quantize script runs from
+# there and the serving stack only ever sees the output directory.
+llmcompressor==0.15.0
+compressed-tensors==0.20.1
