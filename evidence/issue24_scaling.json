@@ -1,0 +1,80 @@
+{
+  "issue": 24,
+  "profile": "qwen production: inproc engine, W8A8, KV 128MB, max_num_seqs 4, max_num_batched_tokens 512",
+  "baseline_curve": [
+    {
+      "concurrency": 1,
+      "req_per_s": 0.184,
+      "tokens_per_s": 10.1,
+      "round_req_per_s": [
+        0.183,
+        0.186
+      ],
+      "round_latency_p50_s": [
+        6.1,
+        4.03
+      ]
+    },
+    {
+      "concurrency": 2,
+      "req_per_s": 0.314,
+      "tokens_per_s": 17.2,
+      "round_req_per_s": [
+        0.314,
+        0.314
+      ],
+      "round_latency_p50_s": [
+        5.07,
+        5.04
+      ]
+    },
+    {
+      "concurrency": 4,
+      "req_per_s": 0.506,
+      "tokens_per_s": 27.8,
+      "round_req_per_s": [
+        0.495,
+        0.518
+      ],
+      "round_latency_p50_s": [
+        6.04,
+        6.04
+      ]
+    },
+    {
+      "concurrency": 6,
+      "req_per_s": 0.497,
+      "tokens_per_s": 27.3,
+      "round_req_per_s": [
+        0.518,
+        0.477
+      ],
+      "round_latency_p50_s": [
+        9.07,
+        10.07
+      ]
+    },
+    {
+      "concurrency": 8,
+      "req_per_s": 0.288,
+      "tokens_per_s": 15.8,
+      "round_req_per_s": [
+        0.514,
+        0.063
+      ],
+      "round_latency_p50_s": [
+        12.11,
+        178.55
+      ]
+    }
+  ],
+  "findings": [
+    "Throughput scales 10.1 -> 17.2 -> 27.8 tok/s at concurrency 1 -> 2 -> 4; the knee is exactly max_num_seqs=4.",
+    "Concurrency 6 is flat (27.3 tok/s) with ~60% worse p50 latency: pure queueing, no gain.",
+    "Concurrency 8 is unstable, not just flat: round 1 normal (0.514 req/s), round 2 collapsed (0.063 req/s, p50 latency 178s) - KV-pressure preemption/recompute thrash signature.",
+    "Variant max_num_seqs=6 + KV 192MB: warmed cleanly (61.4s) from a quiet host, but the engine actor DIED under concurrency-8 load and two replacement actors died during rebuild (build transient + resident stack exceeds the ~6.4GB host limit) - a replacement death loop, stopped manually.",
+    "Binding constraint: host memory headroom at engine build/serve transients, NOT the KV size or the sequence cap. Raising either knob consumes the headroom that keeps the engine alive.",
+    "Decision: profile stays at max_num_seqs=4 / KV 128MB (the measured knee). Concurrency beyond the knee must be absorbed by admission control (gateway cap, issue #10) rather than by raising engine limits on this host."
+  ],
+  "variant_s6_note": "benchmark_qwen_scaling_s6.json was never written: the run was aborted when the actor death loop was confirmed. No partial numbers are reported for the variant."
+}

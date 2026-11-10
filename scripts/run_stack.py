@@ -304,7 +304,15 @@ QWEN_CONSUMER_ENV = {
     "LLMOPS_PREFIX_CACHING": "1",
     "LLMOPS_KV_MB": "128",
     "LLMOPS_MAX_NUM_SEQS": "4",
-    "LLMOPS_MAX_NUM_BATCHED_TOKENS": "512",
+    # Issue #23: align the dispatcher's admission window with the
+    # engine's sequence capacity so waiting work stays in the
+    # policy-ordered queue (shortest-first + aging, the consumer's
+    # default policy) instead of piling up inside vLLM's FCFS queue.
+    "LLMOPS_MAX_INFLIGHT": "4",
+    # Issue #22 sweep (256/512/1024 under a mixed long/short workload):
+    # 256 was best or tied on every metric — short-request p50 6.0s vs
+    # 7.3s (512) and 10.4s (1024), with no cost to long requests.
+    "LLMOPS_MAX_NUM_BATCHED_TOKENS": "256",
     "LLMOPS_MAX_MODEL_LEN": "2048",
     "LLMOPS_EXECUTOR_BACKEND": "uni",
     "LLMOPS_ENGINE_MODE": "inproc",

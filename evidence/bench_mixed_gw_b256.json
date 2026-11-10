@@ -1,0 +1,37 @@
+{
+  "transport": "gateway",
+  "longs": 3,
+  "shorts": 12,
+  "rounds": [
+    {
+      "makespan_s": 26.73,
+      "long": {
+        "n": 3,
+        "ok": 3,
+        "latency_p50_s": 19.94,
+        "latency_p95_s": 25.92
+      },
+      "short": {
+        "n": 12,
+        "ok": 12,
+        "latency_p50_s": 22.69,
+        "latency_p95_s": 26.73
+      }
+    },
+    {
+      "makespan_s": 11.16,
+      "long": {
+        "n": 3,
+        "ok": 3,
+        "latency_p50_s": 10.55,
+        "latency_p95_s": 11.16
+      },
+      "short": {
+        "n": 12,
+        "ok": 12,
+        "latency_p50_s": 6.02,
+        "latency_p95_s": 11.04
+      }
+    }
+  ]
+}
