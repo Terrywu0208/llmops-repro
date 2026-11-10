@@ -22,6 +22,13 @@ import os
 import time
 
 os.environ.setdefault("RAY_AUTH_MODE", "disabled")
+# Disable Ray's memory monitor: in this sandbox psutil reports HOST
+# memory (8.3GB total, other tenants included), not the ~6.4GB cgroup
+# budget, so the monitor kills healthy workers whenever the host
+# spikes. Found the hard way on 2026-11-10: raylet logged "Node memory
+# usage above threshold, used: 7906594816" while this cell's total RSS
+# was 2.1GB, and engine-actor builds died / vLLM refused to build.
+os.environ.setdefault("RAY_memory_monitor_refresh_ms", "0")
 
 from ray._private.node import Node
 from ray._private.parameter import RayParams

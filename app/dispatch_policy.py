@@ -93,6 +93,21 @@ class PriorityWorkQueue:
             _, _, item = self._items.pop(idx)
             return item
 
+    def peek_nowait(self) -> dict:
+        """The item get_nowait() would return, without removing it.
+
+        Issue #27: token-budget admission must price the head item
+        BEFORE committing to the pop — if it does not fit the budget,
+        it stays queued (head-of-line, deliberately: with the
+        priority policy the head is the cheapest effective item, and
+        scanning past it would break the ordering's fairness). Only
+        the dispatcher thread consumes, so peek-then-get is race-free.
+        """
+        with self._lock:
+            if not self._items:
+                raise queue.Empty
+            return self._items[self._pick_index()][2]
+
     def _pick_index(self) -> int:
         if self._policy == "fifo" or len(self._items) == 1:
             # Items are appended in arrival order; index 0 is oldest.

@@ -1,0 +1,42 @@
+{
+  "issue": 30,
+  "question": "Does torch.compile (LLMOPS_ENFORCE_EAGER=0) beat eager on the production Qwen profile, and is the warm-up cost acceptable?",
+  "method": "Same-session A/B, identical benchmark (scripts/benchmark.py --levels 1,4 --n 4 --rounds 1, gateway cache disabled), production profile otherwise unchanged. Warm = consumer 'actor warmed' measure. Note: the first eager benchmark attempt was lost to a runtime restart (VM replacement) and a GenerationTimeout pileup in the old consumer log; the stack was rebuilt and both arms re-measured cleanly in one session.",
+  "eager": {
+    "warm_s": 90.9,
+    "conc1": {
+      "tok_s": 8.75,
+      "ttft_ms": 340,
+      "tpot_ms": 83.7,
+      "output_tokens": 150
+    },
+    "conc4": {
+      "tok_s": 16.4,
+      "ttft_ms": 1251,
+      "tpot_ms": 90.1,
+      "output_tokens": 150
+    },
+    "actor_rss_gb": 4.01
+  },
+  "compile": {
+    "warm_s": 153.6,
+    "conc1": {
+      "tok_s": 7.38,
+      "ttft_ms": 588,
+      "tpot_ms": 79.2,
+      "output_tokens": 131
+    },
+    "conc4": {
+      "tok_s": 18.46,
+      "ttft_ms": 1251,
+      "tpot_ms": 82.4,
+      "output_tokens": 131
+    },
+    "actor_rss_gb": 4.01
+  },
+  "verdict": "REJECTED for this host/profile: conc4 +13% but conc1 -16% tok/s and +73% TTFT, warm +69% paid on every actor (re)start (canary/rebuild/replacement). LLMOPS_ENFORCE_EAGER knob kept (default eager).",
+  "raw": [
+    "evidence/bench_i30_eager.json",
+    "evidence/bench_i30_compile.json"
+  ]
+}

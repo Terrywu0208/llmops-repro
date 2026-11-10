@@ -1,0 +1,15 @@
+{
+  "issue": 27,
+  "feature": "Token-budget admission: dispatcher admits while inflight count < LLMOPS_MAX_INFLIGHT AND inflight estimated tokens + head estimate <= LLMOPS_TOKEN_BUDGET. Estimate = ceil(prompt_chars/4) + max_tokens (app/budget_policy.py). Head priced via PriorityWorkQueue.peek_nowait before the pop; reservations released at terminal handling in _finish (and on the deadline-expiry / no-actor paths). Gauge inference_inflight_tokens. Progress guarantee: an empty system always admits one request, however large.",
+  "tests": "tests/test_budget_policy.py: 5 passed (estimate math, budget admit/refuse/release, progress guarantee, disabled budget, queue peek); full suite 59 passed",
+  "acceptance_live": {
+    "setup": "production Qwen profile with forcing LLMOPS_TOKEN_BUDGET=1024 (profile default is 4096)",
+    "budget_binds": {
+      "requests": "two identical longs: prompt 1474 chars, max_tokens 200 -> estimate ceil(1474/4)+200 = 569 each; 569+569 = 1138 > 1024",
+      "mid_run_gauge": "inference_inflight_tokens = 569 (exactly one request's estimate) while the count cap (4) had free slots",
+      "outcomes": "A completed at 15s; B completed at 27s \u2014 B was admitted only after A released its reservation"
+    },
+    "progress_guarantee": "single request with an 8000-char prompt + 512 max_tokens (estimate 2512 > 1024 budget) completed in 18s",
+    "production_restore": "consumer relaunched with LLMOPS_TOKEN_BUDGET=4096 (from the qwen profile in run_stack.py, sized under the engine's 4608-token KV capacity); warmed 62.6s; smoke 'Paris.' 540ms"
+  }
+}

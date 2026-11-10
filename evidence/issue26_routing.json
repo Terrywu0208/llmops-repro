@@ -1,0 +1,54 @@
+{
+  "issue": 26,
+  "feature": "Least-loaded actor routing: per-actor in-flight counts (app/routing_policy.py LoadTable); canary cohort chosen first, least-loaded within cohort; acquire at pick time in pick_actor/pick_canary_actor, release exactly once at terminal handling (_finish for the Kafka path, flag-guarded release on the stream path), forget on replace/rebuild/scale-down. LLMOPS_ROUTING=round_robin restores legacy picks.",
+  "tests": "tests/test_routing_policy.py: 6 passed; full suite 54 passed",
+  "production_functional": "Qwen profile (pool=1, routing degenerates to the single actor): startup log 'routing: least_loaded', warm 55.5s, smoke 'Paris.' 676ms",
+  "ab_measurement": {
+    "setup": "SmolLM2-135M profile, pool scaled to 2 actors via desired_replicas.txt, LLMOPS_MAX_INFLIGHT=8; workload scripts/bench_routing.py: 6 long generations (max_tokens 256) fired at once, then 8 short requests dripped every 2.5s; per-actor work = /proc utime+stime delta of the InferenceActor processes",
+    "round_robin": {
+      "arm": "round_robin",
+      "longs": 6,
+      "shorts": 8,
+      "short_latency_s": [
+        17.62,
+        15.11,
+        12.6,
+        10.09,
+        7.58,
+        5.03,
+        2.53,
+        1.03
+      ],
+      "short_p50_s": 10.09,
+      "short_p95_s": 17.62,
+      "makespan_s": 21.3,
+      "actor_cpu_delta_s": {
+        "12740": 9.9,
+        "13091": 10.0
+      }
+    },
+    "least_loaded": {
+      "arm": "least_loaded",
+      "longs": 6,
+      "shorts": 8,
+      "short_latency_s": [
+        17.67,
+        15.17,
+        12.6,
+        10.1,
+        7.59,
+        5.05,
+        2.54,
+        1.04
+      ],
+      "short_p50_s": 10.1,
+      "short_p95_s": 17.67,
+      "makespan_s": 21.3,
+      "actor_cpu_delta_s": {
+        "13469": 9.9,
+        "13747": 10.1
+      }
+    },
+    "verdict": "Dead tie on every metric (short p50 10.09 vs 10.10s; p95 17.62 vs 17.67s; makespan 21.3s both; actor CPU balanced both arms). The short-latency staircase is produced by the dispatcher admission window draining as longs complete, and admitted shorts are served by in-engine batching alongside the longs \u2014 actor choice is not the binding layer on this topology. Kept as default: zero cost, strictly more information than rotation, and it is the correct behavior when loads genuinely desync (e.g. a fresh replacement actor beside a busy incumbent)."
+  }
+}

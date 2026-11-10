@@ -56,6 +56,10 @@ DEFAULT_MAX_TOKENS = int(os.environ.get("DEFAULT_MAX_TOKENS", "128"))
 MAX_INFLIGHT = int(os.environ.get("GATEWAY_MAX_INFLIGHT", "64"))
 INFLIGHT_EXPIRY_S = float(os.environ.get("GATEWAY_INFLIGHT_EXPIRY_S", "900"))
 RETRY_AFTER_S = os.environ.get("GATEWAY_RETRY_AFTER_S", "2")
+# Issue #28: exact-match response cache for deterministic requests.
+CACHE_SIZE = int(os.environ.get("LLMOPS_CACHE_SIZE", "128"))
+CACHE_TTL_S = float(os.environ.get("LLMOPS_CACHE_TTL_S", "300"))
+ACTIVE_MODEL_FILE = DATA_DIR / "active_model.txt"
 CONSUMER_STREAM_URL = os.environ.get(
     "CONSUMER_STREAM_URL", "http://127.0.0.1:8003/stream"
 )
@@ -83,6 +87,21 @@ except Exception:  # noqa: BLE001
     except Exception:  # noqa: BLE001
         setup_telemetry = None  # type: ignore[assignment]
 
+try:  # Issue #25: deadline conversion (same dual-import pattern)
+    from app.deadline_policy import make_deadline_ts
+except Exception:  # noqa: BLE001
+    from deadline_policy import make_deadline_ts  # type: ignore[no-redef]
+
+try:  # Issue #29: sampling normalisation (same dual-import pattern)
+    from app.sampling_policy import is_deterministic, normalize_sampling
+except Exception:  # noqa: BLE001
+    from sampling_policy import is_deterministic, normalize_sampling  # type: ignore[no-redef]
+
+try:  # Issue #28: response cache (same dual-import pattern)
+    from app.cache_policy import ResponseCache, build_key
+except Exception:  # noqa: BLE001
+    from cache_policy import ResponseCache, build_key  # type: ignore[no-redef]
+
 if setup_telemetry is not None:
     try:
         setup_telemetry("gateway")
@@ -107,6 +126,65 @@ GATEWAY_REJECTED_TOTAL = Counter(
     "gateway_rejected_total",
     "Total /generate requests rejected by admission control (429)",
 )
+GATEWAY_CACHE_TOTAL = Counter(
+    "gateway_cache_total",
+    "Response cache outcomes by result (issue #28)",
+    ["result"],
+)
+
+# Issue #28 state: the cache itself, plus pending fills — request_id
+# -> (cache_key, model_version) for accepted deterministic requests
+# whose output has not been observed yet. The async path never shows
+# the gateway a completion directly, so entries move into the cache
+# lazily, when /result first observes the completed row.
+_response_cache = ResponseCache(CACHE_SIZE, CACHE_TTL_S)
+_pending_cache: dict[str, tuple[str, str]] = {}
+_PENDING_CACHE_MAX = 2048
+_model_version_memo: tuple[float, str] = (0.0, "")
+
+
+def _current_model_version() -> str:
+    """Basename of the active-model pointer, mtime-cached. "" when
+    unreadable (the cache then simply does not engage)."""
+    global _model_version_memo
+    try:
+        mtime = ACTIVE_MODEL_FILE.stat().st_mtime
+    except OSError:
+        return ""
+    memo_mtime, memo_value = _model_version_memo
+    if mtime != memo_mtime:
+        try:
+            raw = ACTIVE_MODEL_FILE.read_text().strip()
+        except OSError:
+            return ""
+        memo_value = Path(raw).name if raw else ""
+        _model_version_memo = (mtime, memo_value)
+    return memo_value
+
+
+def _insert_cached_result_sync(request_id: str, output: str,
+                               model_version: str,
+                               latency_ms: float) -> bool:
+    """Write a completed result row for a cache hit. False on any
+    sqlite problem — the caller then falls back to the normal Kafka
+    path, so a cache failure can never fail a request."""
+    try:
+        conn = sqlite3.connect(str(RESULTS_DB), timeout=5.0)
+        try:
+            conn.execute(RESULTS_SCHEMA)
+            conn.execute(
+                "INSERT OR REPLACE INTO results"
+                " (request_id, status, output, latency_ms, batch_size,"
+                " model_version, created_at) VALUES (?,?,?,?,?,?,?)",
+                (request_id, "completed", output, latency_ms, 1,
+                 model_version, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 # Accepted-but-not-yet-completed request ids -> accept time. The
 # sweeper below removes an id when its result row lands in sqlite, or
@@ -223,11 +301,38 @@ except Exception:  # noqa: BLE001
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=8000)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=512)
+    # Issue #25: optional client deadline. Converted ONCE here into an
+    # absolute timestamp that travels with the request, so queueing,
+    # Kafka transit and retries all consume the same budget.
+    deadline_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
+    # Issue #29: sampling controls. Out-of-range values fail HERE with
+    # a 422 (pydantic bounds) instead of poisoning the engine; the
+    # normalised dict travels in the Kafka message / stream payload.
+    temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    top_p: Optional[float] = Field(default=None, gt=0, le=1)
+    stop: Optional[list] = Field(default=None)
+    seed: Optional[int] = Field(default=None)
+    guided_json: Optional[dict] = Field(default=None)
+
+    def sampling_dict(self) -> dict:
+        """The normalised sampling dict for this request ({} = the
+        pre-#29 behaviour: greedy, no stops, no seed, no guidance)."""
+        raw = {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "stop": self.stop,
+            "seed": self.seed,
+            "guided_json": self.guided_json,
+        }
+        return normalize_sampling(raw)
 
 
 class GenerateResponse(BaseModel):
     request_id: str
     status: str = "accepted"
+    # Issue #28: True when the response came from the exact-match
+    # cache (status is then already "completed").
+    cached: bool = False
 
 
 # --------------------------------------------------------------------------
@@ -270,9 +375,19 @@ async def health() -> dict:
         "producer_connected": producer is not None,
         "inflight": len(_inflight),
         "max_inflight": MAX_INFLIGHT,
+        "cache_entries": len(_response_cache),
         "draining": _draining,
         "ts": time.time(),
     }
+
+
+def _sampling_or_422(req: GenerateRequest) -> dict:
+    """Issue #29: normalise sampling BEFORE any admission state is
+    taken, so a validation failure (422) can never leak a slot."""
+    try:
+        return req.sampling_dict()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/generate", response_model=GenerateResponse, status_code=202)
@@ -284,7 +399,35 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
             status_code=503,
             detail="gateway is draining for shutdown; retry shortly",
         )
+    sampling = _sampling_or_422(req)
+    gen_started = time.perf_counter()
     request_id = uuid.uuid4().hex
+    # Issue #28: exact-match cache for deterministic requests. A hit
+    # answers synchronously — a fresh request_id whose result row is
+    # already completed.
+    cache_key: Optional[str] = None
+    cache_version = ""
+    if _response_cache.enabled and is_deterministic(sampling):
+        cache_version = _current_model_version()
+        if cache_version:
+            cache_key = build_key(
+                cache_version, req.prompt,
+                req.max_tokens or DEFAULT_MAX_TOKENS, sampling)
+            hit = _response_cache.get(cache_key)
+            if hit is not None:
+                hit_id = uuid.uuid4().hex
+                hit_ms = round(
+                    (time.perf_counter() - gen_started) * 1000.0, 2)
+                if _insert_cached_result_sync(
+                        hit_id, hit, cache_version, hit_ms):
+                    GATEWAY_CACHE_TOTAL.labels(result="hit").inc()
+                    GATEWAY_REQUESTS_TOTAL.inc()
+                    return GenerateResponse(
+                        request_id=hit_id, status="completed",
+                        cached=True)
+                # sqlite write failed: fall through to the normal
+                # path — a cache failure must never fail a request.
+            GATEWAY_CACHE_TOTAL.labels(result="miss").inc()
     # Admission control (issue #10): past the cap, fail fast with a
     # retryable 429 instead of accepting work whose completion time
     # nobody can bound.
@@ -302,6 +445,8 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
         "prompt": req.prompt,
         "max_tokens": req.max_tokens or DEFAULT_MAX_TOKENS,
         "ts": time.time(),
+        "deadline_ts": make_deadline_ts(time.time(), req.deadline_seconds),
+        "sampling": sampling,
     }
     # Propagate the W3C trace context in Kafka headers so the consumer
     # continues THIS trace: one end-to-end trace per request in Jaeger.
@@ -326,6 +471,12 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
         ) from exc
     GATEWAY_PUBLISH_LATENCY.observe(time.perf_counter() - started)
     GATEWAY_REQUESTS_TOTAL.inc()
+    if cache_key is not None:
+        # Issue #28: remember this request so its completion can fill
+        # the cache when /result first observes it (lazy fill).
+        if len(_pending_cache) >= _PENDING_CACHE_MAX:
+            _pending_cache.pop(next(iter(_pending_cache)), None)
+        _pending_cache[request_id] = (cache_key, cache_version)
     return GenerateResponse(request_id=request_id)
 
 
@@ -340,6 +491,8 @@ async def stream(req: GenerateRequest):
     payload = {
         "prompt": req.prompt,
         "max_tokens": req.max_tokens or DEFAULT_MAX_TOKENS,
+        "deadline_ts": make_deadline_ts(time.time(), req.deadline_seconds),
+        "sampling": _sampling_or_422(req),
     }
 
     async def relay():
@@ -356,6 +509,14 @@ async def result(request_id: str) -> dict:
     row = await asyncio.to_thread(_fetch_result_sync, request_id)
     if row is None:
         return {"request_id": request_id, "status": "pending"}
+    # Issue #28 lazy fill: the first observation of a completed row
+    # for a cacheable request stores its output for future hits.
+    pending = _pending_cache.pop(request_id, None)
+    if pending is not None and row.get("status") == "completed":
+        key, version = pending
+        if row.get("model_version") == version and row.get("output"):
+            _response_cache.put(key, row["output"])
+            GATEWAY_CACHE_TOTAL.labels(result="store").inc()
     return row
 
 
