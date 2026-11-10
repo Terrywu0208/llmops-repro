@@ -1,0 +1,47 @@
+{
+  "issue": 32,
+  "fp8_kv": {
+    "builds_on_cpu_backend": true,
+    "kv_capacity_tokens": {
+      "bf16": 4608,
+      "fp8": 9344,
+      "ratio": 2.03,
+      "source": "actor startup log kv_cache_utils 'CPU KV cache size' at 128MB kv_cache_memory_bytes"
+    },
+    "conc4": {
+      "bf16": {
+        "tok_s": 16.47,
+        "tpot_ms": 87.6
+      },
+      "fp8": {
+        "tok_s": 14.23,
+        "tpot_ms": 92.2
+      },
+      "note": "fp8 number is a 3-round rerun (14.23); the first fp8 run's round 1 stalled 63.5s (see stall note) and its 2-round median (9.1) is not representative"
+    },
+    "quality_spot_checks": [
+      "'The capital of France is' -> 'Paris.'",
+      "'List three primary colors' -> 'Red, Blue, Yellow'"
+    ],
+    "long_context_probe": "3 concurrent ~370-token prompts + 256 max_tokens all completed in 8s",
+    "verdict": "ADOPTED in the qwen profile (LLMOPS_KV_CACHE_DTYPE=fp8); #27 token budget raised 4096 -> 8192 in run_stack.py to match the new capacity with the same margin logic"
+  },
+  "block_size_32": {
+    "conc4_clean_round": {
+      "wall_s": 7.1,
+      "output_tokens": 131,
+      "tpot_ms": 89.4
+    },
+    "vs_block16_fp8_clean_rounds": {
+      "wall_s": "8.1-9.2",
+      "tpot_ms": 92.2
+    },
+    "verdict": "No measurable difference; keep the vLLM default 16 (finer prefix-cache sharing granularity)"
+  },
+  "stall_note": "Intermittent multi-minute round-1 stalls were observed tonight across unrelated configurations (58.6s first submit in the #28 session, 63.5s fp8 round 1, 439.7s block32 round 1, an actor death after the OMP2 arm). Clean rounds in every arm reproduced within ~1s of each other, and no stall correlates with the variable under test; on a 1.5-shared-CPU multi-tenant cell this is treated as host noise and reported rather than hidden. All medians quoted for verdicts use stall-free rounds where a stall is documented.",
+  "raw": [
+    "evidence/bench_i32_fp8.json",
+    "evidence/bench_i32_fp8b.json",
+    "evidence/bench_i32_b32.json"
+  ]
+}

@@ -309,6 +309,17 @@ QWEN_CONSUMER_ENV = {
     # policy-ordered queue (shortest-first + aging, the consumer's
     # default policy) instead of piling up inside vLLM's FCFS queue.
     "LLMOPS_MAX_INFLIGHT": "4",
+    # Issue #32: fp8 KV cache — the CPU backend genuinely uses it
+    # (actor log: KV capacity 9,344 tokens vs 4,608 bf16 for the same
+    # 128 MB) at ~5% TPOT cost; quality spot checks passed. Adopted
+    # for the doubled long-context headroom.
+    "LLMOPS_KV_CACHE_DTYPE": "fp8",
+    # Issue #27: token-budget admission as the second bound. The
+    # engine's KV cache holds 9,344 tokens total with fp8 KV (actor
+    # startup log); 8192 keeps summed prompt+generation estimates
+    # under it with margin, so the engine is not asked to preempt
+    # for KV space.
+    "LLMOPS_TOKEN_BUDGET": "8192",
     # Issue #22 sweep (256/512/1024 under a mixed long/short workload):
     # 256 was best or tied on every metric — short-request p50 6.0s vs
     # 7.3s (512) and 10.4s (1024), with no cost to long requests.

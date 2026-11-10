@@ -1,0 +1,22 @@
+{
+  "arm": "round_robin",
+  "longs": 6,
+  "shorts": 8,
+  "short_latency_s": [
+    17.62,
+    15.11,
+    12.6,
+    10.09,
+    7.58,
+    5.03,
+    2.53,
+    1.03
+  ],
+  "short_p50_s": 10.09,
+  "short_p95_s": 17.62,
+  "makespan_s": 21.3,
+  "actor_cpu_delta_s": {
+    "12740": 9.9,
+    "13091": 10.0
+  }
+}

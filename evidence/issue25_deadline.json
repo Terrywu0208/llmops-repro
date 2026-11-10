@@ -1,0 +1,43 @@
+{
+  "issue": 25,
+  "feature": "End-to-end request deadlines (deadline_seconds -> absolute deadline_ts at the gateway; enforced at dispatcher admission, in flight, and on the stream path)",
+  "code": [
+    "app/deadline_policy.py (new, pure helpers)",
+    "app/gateway.py (GenerateRequest.deadline_seconds; deadline_ts in Kafka message + stream payload)",
+    "app/consumer.py (EXPIRED metric; admission _expire(); in-flight deadline sweep + abort; _finish DeadlineExceeded branch: no retry, no DLQ; stream admission refusal + per-token wait tightened by remaining budget)"
+  ],
+  "tests": "tests/test_deadline_policy.py: 6 passed; full suite 48 passed",
+  "acceptance_live": {
+    "baseline_no_deadline": "completed 'Paris.'",
+    "generous_deadline_120s": "completed",
+    "inflight_deadline": {
+      "request": "long prompt, max_tokens 512, deadline_seconds 6",
+      "result": "error:DeadlineExceeded after ~8s",
+      "consumer_log": "deadline exceeded in flight: 26c16c42...; aborting engine request"
+    },
+    "admission_expiry": {
+      "setup": "4 long no-deadline jobs fill all inflight slots; 5th request deadline_seconds 5",
+      "result": "status 'expired' after 13.9s in queue",
+      "consumer_log": "expired 2aebaebf... at admission: deadline passed after 13.9s in queue"
+    },
+    "stream_admission_refusal": {
+      "setup": "POST :8003/stream with deadline_ts 30s in the past",
+      "result": "single SSE event {done: true, stats: {error: DeadlineExceeded}}, no generation dispatched"
+    },
+    "stream_inflight": {
+      "setup": "gateway /stream, long generation, deadline_seconds 4",
+      "result": "37 token events, then final event stats.error = DeadlineExceeded"
+    },
+    "metrics_prometheus": {
+      "inference_expired_total{stage=admission}": 1.0,
+      "inference_expired_total{stage=inflight}": 1.0,
+      "inference_expired_total{stage=stream}": 2.0
+    }
+  },
+  "design_rules": [
+    "absolute timestamp minted once at ingestion so queueing/Kafka transit/retries share one budget",
+    "expiry is a client-contract outcome: terminal, observable (row + metric + published result), never retried, never DLQ'd",
+    "malformed deadline values are treated as 'no deadline' so a bad client field cannot wedge the dispatcher"
+  ],
+  "infra_fix_in_same_branch": "scripts/ray_head.py now sets RAY_memory_monitor_refresh_ms=0 itself: the monitor reads HOST memory stats in this sandbox (8.3GB incl. other tenants) and killed healthy engine builds while the cell's own RSS was 2.1GB (raylet log: 'used: 7906594816' vs ~6.4GB cgroup budget)."
+}

@@ -137,6 +137,14 @@ ENGINE_CFG = {
     # continuous-batching semantics are identical (same scheduler,
     # same OutputProcessor); only the process topology changes.
     "engine_mode": os.environ.get("LLMOPS_ENGINE_MODE", "async"),
+    # Issue #30: eager vs torch.compile. Eager (the default, and the
+    # only mode measured so far) skips graph capture/compilation
+    # entirely; #30 evaluates whether compile earns its warm-up cost.
+    "enforce_eager": os.environ.get("LLMOPS_ENFORCE_EAGER", "1") == "1",
+    # Issue #32 probes: KV cache dtype ("auto" = model dtype) and
+    # block size (0 = vLLM default).
+    "kv_cache_dtype": os.environ.get("LLMOPS_KV_CACHE_DTYPE", "auto"),
+    "block_size": int(os.environ.get("LLMOPS_BLOCK_SIZE", "0")),
 }
 
 RESULTS_SCHEMA = """
@@ -251,6 +259,10 @@ from app.canary_policy import (  # noqa: E402
     cohort_for,
     evaluate_canary,
 )
+from app import deadline_policy  # noqa: E402
+from app.routing_policy import LoadTable  # noqa: E402
+from app import budget_policy  # noqa: E402
+from app import sampling_policy  # noqa: E402
 
 QUEUE_DEPTH = Gauge("inference_queue_depth", "Requests waiting in the in-memory queue")
 BATCH_SIZE = Histogram(
@@ -298,11 +310,19 @@ RETRIES = Counter(
 )
 ACTORS = Gauge("inference_actors", "Number of live Ray inference actors")
 INFLIGHT = Gauge("inference_inflight", "Requests dispatched but not yet finished")
+INFLIGHT_TOKENS = Gauge(
+    "inference_inflight_tokens",
+    "Estimated tokens (prompt + max generation) of in-flight requests (issue #27)")
 DLQ_PUBLISHED = Counter(
     "inference_dlq_total", "Requests quarantined to the dead-letter topic (issue #15)")
 GEN_TIMEOUTS = Counter(
     "inference_generation_timeouts_total",
     "Generations cut by the per-generation timeout (issue #15)")
+EXPIRED = Counter(
+    "inference_expired_total",
+    "Requests ended by their client deadline (issue #25): dropped at "
+    "admission, aborted in flight, or refused/aborted on the stream path",
+    ["stage"])
 COHORT_REQUESTS = Counter(
     "inference_cohort_requests_total",
     "Terminal request outcomes by serving cohort (issue #16)",
@@ -390,6 +410,9 @@ class InferenceActor:
             if self._cfg.get("executor_backend") == "uni":
                 # Issue #19: single-process executor (see ENGINE_CFG).
                 extra["distributed_executor_backend"] = "uni"
+            if int(self._cfg.get("block_size", 0)) > 0:
+                # Issue #32: KV block-size probe (vLLM default is 16).
+                extra["block_size"] = int(self._cfg["block_size"])
             if int(self._cfg.get("max_num_batched_tokens", 0)) > 0:
                 # Issue #19: cap the scheduling batch (vLLM default
                 # here was 2048 scheduled tokens). The post-load
@@ -401,10 +424,11 @@ class InferenceActor:
                     self._cfg["max_num_batched_tokens"])
             common = dict(
                 model=self._model_path,
-                enforce_eager=True,
+                enforce_eager=bool(self._cfg.get("enforce_eager", True)),
                 max_model_len=self._model_max_len(),
                 max_num_seqs=int(self._cfg.get("max_num_seqs", 8)),
                 dtype=self._cfg.get("dtype", "float32"),
+                kv_cache_dtype=self._cfg.get("kv_cache_dtype", "auto"),
                 kv_cache_memory_bytes=int(self._cfg.get("kv_mb", 256)) * 1024 * 1024,
                 enable_prefix_caching=bool(self._cfg.get("prefix_caching", False)),
                 **extra,
@@ -601,6 +625,7 @@ class InferenceActor:
         prompt: str,
         max_tokens: int = 128,
         token_queue: Any = None,
+        sampling: Any = None,
     ) -> dict:
         """Generate for one request, streaming token deltas to
         token_queue (a ray.util.queue.Queue) when given. Returns the
@@ -609,7 +634,27 @@ class InferenceActor:
         from vllm import SamplingParams
         from vllm.sampling_params import RequestOutputKind
 
-        params = SamplingParams(max_tokens=int(max_tokens), temperature=0.0)
+        # Issue #29: client sampling, re-normalised here so a
+        # hand-crafted message cannot push an out-of-range sampler
+        # into the engine. Unset fields keep the pre-#29 behaviour
+        # (greedy temperature 0.0, no stops, no seed, no guidance).
+        sampling = sampling_policy.normalize_sampling(sampling)
+        params_kwargs: dict = {
+            "max_tokens": int(max_tokens),
+            "temperature": float(sampling.get("temperature", 0.0)),
+        }
+        if "top_p" in sampling:
+            params_kwargs["top_p"] = sampling["top_p"]
+        if "stop" in sampling:
+            params_kwargs["stop"] = sampling["stop"]
+        if "seed" in sampling:
+            params_kwargs["seed"] = sampling["seed"]
+        params = SamplingParams(**params_kwargs)
+        if "guided_json" in sampling:
+            from vllm.sampling_params import StructuredOutputsParams
+
+            params.structured_outputs = StructuredOutputsParams(
+                json=sampling["guided_json"])
         # DELTA outputs: each yield carries only the new tokens/text
         # (the default CUMULATIVE mode re-sends the whole text and the
         # v1 output processor merges yields under backpressure).
@@ -709,6 +754,10 @@ _pool_lock = threading.Lock()
 _pool: list = []
 _pool_model_path = ""
 _rr_index = 0
+# Issue #26: least-loaded routing. LLMOPS_ROUTING=round_robin restores
+# the legacy pure round-robin picks (kept for A/B measurement).
+_ROUTING = os.environ.get("LLMOPS_ROUTING", "least_loaded")
+_load_table = LoadTable()
 
 
 def current_model_path() -> str:
@@ -773,6 +822,7 @@ def scale_pool(n: int) -> int:
             victims.append(_pool.pop())
         need = n - len(_pool)
     for actor in victims:
+        _load_table.forget(actor)  # issue #26
         try:
             ray.kill(actor)
         except Exception:  # noqa: BLE001
@@ -805,6 +855,7 @@ def rebuild_pool() -> int:
         old, _pool = _pool, fresh
         ACTORS.set(len(_pool))
     for actor in old:
+        _load_table.forget(actor)  # issue #26
         try:
             ray.kill(actor)
         except Exception:  # noqa: BLE001
@@ -817,6 +868,9 @@ def pick_actor():
     with _pool_lock:
         if not _pool:
             return None
+        if _ROUTING == "least_loaded":
+            actor, _rr_index = _load_table.acquire(list(_pool), _rr_index)
+            return actor
         actor = _pool[_rr_index % len(_pool)]
         _rr_index += 1
         return actor
@@ -837,6 +891,7 @@ def replace_actor(dead) -> None:
             ACTORS.set(len(_pool))
         else:
             return
+    _load_table.forget(dead)  # issue #26: drop the dead actor's counts
     try:
         ray.kill(dead)
     except Exception:  # noqa: BLE001
@@ -910,6 +965,10 @@ def pick_canary_actor():
     with _pool_lock:
         if not _canary_pool:
             return None
+        if _ROUTING == "least_loaded":
+            actor, _canary_rr_index = _load_table.acquire(
+                list(_canary_pool), _canary_rr_index)
+            return actor
         actor = _canary_pool[_canary_rr_index % len(_canary_pool)]
         _canary_rr_index += 1
         return actor
@@ -1299,6 +1358,11 @@ class InferenceService:
         self.stop_event = threading.Event()
         self.producer: Optional[KafkaProducer] = None
         self.offset_tracker = OffsetTracker()
+        # Issue #27: token-budget admission (0 = disabled, count-only).
+        from app.budget_policy import TokenBudget
+
+        self._token_budget = TokenBudget(
+            int(os.environ.get("LLMOPS_TOKEN_BUDGET", "0")))
         # Issue #15 drain state: when the drain started (signal time)
         # and whether the dispatcher has fully wound down.
         self._drain_started: Optional[float] = None
@@ -1434,18 +1498,39 @@ class InferenceService:
                 # draining).
                 if not stopping:
                     while len(inflight) < MAX_INFLIGHT:
+                        # Issue #27: price the head item BEFORE the
+                        # pop; if its estimated tokens do not fit the
+                        # remaining budget it stays queued this pass
+                        # (head-of-line is deliberate — see
+                        # dispatch_policy.peek_nowait).
                         try:
-                            item = self.work_queue.get_nowait()
+                            head = self.work_queue.peek_nowait()
                         except queue.Empty:
                             break
+                        cost = budget_policy.estimate_request_tokens(head)
+                        if not self._token_budget.try_admit(cost):
+                            break
+                        item = self.work_queue.get_nowait()
+                        # Issue #25: the client's deadline passed while
+                        # this request waited in the queue. Drop it on
+                        # purpose — terminal "expired" row, offset
+                        # committed, never retried, never DLQ'd (see
+                        # app/deadline_policy.py).
+                        if deadline_policy.is_expired(item, time.time()):
+                            self._token_budget.release(cost)
+                            self.work_queue.task_done()
+                            self._expire(item)
+                            continue
                         actor, cohort, served_path = _pick_for(
                             item["request_id"])
                         if actor is None:
+                            self._token_budget.release(cost)
                             try:
                                 self.work_queue.put_nowait(item)
                             except queue.Full:
                                 pass
                             break
+                        item["_token_cost"] = cost
                         item["_cohort"] = cohort
                         item["_served_model_path"] = served_path
                         item["_span"] = _start_span(
@@ -1457,11 +1542,13 @@ class InferenceService:
                             str(item.get("prompt", "")),
                             int(item.get("max_tokens") or 128),
                             None,
+                            item.get("sampling"),
                         )
                         inflight[ref] = (item, actor, time.time())
                         self.work_queue.task_done()
                 QUEUE_DEPTH.set(self.work_queue.qsize())
                 INFLIGHT.set(len(inflight))
+                INFLIGHT_TOKENS.set(self._token_budget.used)
                 if not inflight:
                     self.stop_event.wait(0.05)
                     continue
@@ -1491,11 +1578,87 @@ class InferenceService:
                             pass
                         t_item["_timed_out"] = True
                         self._finish(t_item, t_actor, t_ts, ref)
+                # Issue #25: deadline sweep. A request whose client
+                # deadline passes mid-generation is aborted and finished
+                # as error:DeadlineExceeded (_finish handles the flag;
+                # never retried — the budget is gone by definition).
+                for ref, (d_item, d_actor, d_ts) in list(inflight.items()):
+                    if deadline_policy.is_expired(d_item, now):
+                        inflight.pop(ref)
+                        EXPIRED.labels(stage="inflight").inc()
+                        print(
+                            f"[consumer] deadline exceeded in flight: "
+                            f"{d_item['request_id']}; aborting engine "
+                            "request",
+                            flush=True,
+                        )
+                        try:
+                            d_actor.abort_generate.remote(
+                                d_item["request_id"])
+                        except Exception:  # noqa: BLE001 - best effort
+                            pass
+                        d_item["_deadline_exceeded"] = True
+                        self._finish(d_item, d_actor, d_ts, ref)
                 INFLIGHT.set(len(inflight))
+                INFLIGHT_TOKENS.set(self._token_budget.used)
         finally:
             self._dispatcher_done.set()
 
+    def _expire(self, item: dict) -> None:
+        """Issue #25: terminal handling for a request whose deadline
+        passed while it waited in the work queue. Mirrors _finish's
+        terminal bookkeeping (result row, result publish, cohort
+        accounting, offset completion) minus everything generation-
+        related: the request never ran, so there is no span (spans
+        start at dispatch), no retry and no DLQ."""
+        now = time.time()
+        enqueued_at = float(item.get("enqueued_at", now))
+        latency_s = max(0.0, now - enqueued_at)
+        version = model_version_of(current_model_path())
+        EXPIRED.labels(stage="admission").inc()
+        print(
+            f"[consumer] expired {item['request_id']} at admission: "
+            f"deadline passed after {latency_s:.1f}s in queue",
+            flush=True,
+        )
+        INFERENCE_LATENCY.observe(latency_s)
+        QUEUE_WAIT.observe(latency_s)
+        row = {
+            "request_id": item["request_id"],
+            "status": "expired",
+            "output": "",
+            "latency_ms": round(latency_s * 1000.0, 3),
+            "batch_size": 1,
+            "model_version": version,
+            "created_at": now,
+            "prompt_len": len(str(item.get("prompt", ""))),
+            "output_len": 0,
+            "cpu_pct": 0.0,
+            "queue_wait_ms": round(latency_s * 1000.0, 3),
+            "gen_ms": 0.0,
+            "output_tokens": 0,
+            "ttft_ms": 0.0,
+            "tpot_ms": 0.0,
+        }
+        cohort = item.get("_cohort", "stable")
+        COHORT_REQUESTS.labels(cohort=cohort, outcome="expired").inc()
+        COHORT_LATENCY.labels(cohort=cohort).observe(latency_s)
+        if _canary_state in ("warming", "active"):
+            _canary_stats[cohort].record(False, latency_s)
+        write_result(row)
+        self._publish_result(row)
+        kafka_tp = item.get("_kafka_tp")
+        kafka_offset = item.get("_kafka_offset")
+        if kafka_tp is not None and kafka_offset is not None:
+            self.offset_tracker.mark_done(kafka_tp, int(kafka_offset))
+
     def _finish(self, item: dict, actor: Any, dispatch_ts: float, ref: Any) -> None:
+        # Issue #26: this dispatch's load slot ends here, on EVERY
+        # outcome (completion, error, retry decision, timeout/deadline
+        # sweeps) — a requeued request re-acquires when re-dispatched.
+        _load_table.release(actor)
+        # Issue #27: same for the token budget reservation.
+        self._token_budget.release(item.pop("_token_cost", 0))
         now = time.time()
         enqueued_at = float(item.get("enqueued_at", now))
         queue_wait_s = max(0.0, dispatch_ts - enqueued_at)
@@ -1506,7 +1669,17 @@ class InferenceService:
         version = model_version_of(
             item.get("_served_model_path") or current_model_path())
         span = item.pop("_span", None) or _NullSpan()
-        if item.pop("_timed_out", False):
+        if item.pop("_deadline_exceeded", False):
+            # Issue #25: the dispatcher already aborted this generation
+            # at the client's deadline; never ray.get the abandoned ref.
+            out = {"text": "", "output_tokens": 0, "gen_seconds": 0.0,
+                   "ttft_seconds": 0.0, "tpot_seconds": 0.0}
+            status = "error:DeadlineExceeded"
+            error_name = (
+                "DeadlineExceeded: client deadline passed during "
+                "generation; engine request aborted"
+            )
+        elif item.pop("_timed_out", False):
             # Issue #15: the dispatcher already aborted this generation
             # after GEN_TIMEOUT_S; never ray.get the abandoned ref.
             out = {"text": "", "output_tokens": 0, "gen_seconds": 0.0,
@@ -1531,7 +1704,9 @@ class InferenceService:
             if "EngineDead" in error_name or "ActorDied" in error_name \
                     or "OutOfMemoryError" in error_name:
                 replace_actor(actor)
-            if attempts < MAX_ATTEMPTS:
+            # Issue #25: a deadline outcome is never retried — the
+            # budget is gone, so a retry could only expire again.
+            if attempts < MAX_ATTEMPTS and status != "error:DeadlineExceeded":
                 item["_attempts"] = attempts
                 item["enqueued_at"] = time.time()
                 RETRIES.inc()
@@ -1593,11 +1768,13 @@ class InferenceService:
             "ttft_ms": round(ttft_s * 1000.0, 3),
             "tpot_ms": round(tpot_s * 1000.0, 3),
         }
-        if status != "completed":
+        if status != "completed" and status != "error:DeadlineExceeded":
             # Issue #15: this row is terminal (attempts exhausted, or
             # the requeue failed) — quarantine the request to the DLQ
             # with its failure metadata BEFORE the offset commit below
-            # is allowed to advance past it.
+            # is allowed to advance past it. Issue #25: deadline
+            # outcomes are exempt — expiry is the client's contract
+            # ending, not a system failure worth quarantining.
             self._publish_dlq(item, status, error_name, attempts, version)
         # Issue #16: cohort accounting happens exactly here — at the
         # terminal outcome, once per request (retries returned above).
@@ -1718,6 +1895,51 @@ class InferenceService:
             if not prompt_text:
                 return {"error": "prompt is required"}
             max_toks = max(1, min(512, int(payload.get("max_tokens") or 128)))
+            # Issue #25: the gateway forwards the client's absolute
+            # deadline; refuse up front when it has already passed
+            # instead of paying an engine dispatch for nothing.
+            deadline_item = {"deadline_ts": payload.get("deadline_ts")}
+            if deadline_policy.is_expired(deadline_item, time.time()):
+                EXPIRED.labels(stage="stream").inc()
+                expired_id = "stream-" + uuid.uuid4().hex
+                print(
+                    f"[consumer] stream {expired_id} refused: deadline "
+                    "already passed at admission",
+                    flush=True,
+                )
+                try:
+                    write_result({
+                        "request_id": expired_id,
+                        "status": "expired",
+                        "output": "",
+                        "latency_ms": 0.0,
+                        "batch_size": 1,
+                        "model_version": model_version_of(
+                            current_model_path()),
+                        "created_at": time.time(),
+                        "prompt_len": len(prompt_text),
+                        "output_len": 0,
+                        "cpu_pct": 0.0,
+                        "queue_wait_ms": 0.0,
+                        "gen_ms": 0.0,
+                        "output_tokens": 0,
+                        "ttft_ms": 0.0,
+                        "tpot_ms": 0.0,
+                    })
+                except Exception:  # noqa: BLE001
+                    pass
+
+                async def _expired_body():
+                    yield (
+                        "data: "
+                        + json.dumps(
+                            {"done": True,
+                             "stats": {"error": "DeadlineExceeded"}})
+                        + "\n\n"
+                    )
+
+                return StreamingResponse(
+                    _expired_body(), media_type="text/event-stream")
             actor = pick_actor()
             if actor is None:
                 return {"error": "no actors available"}
@@ -1736,10 +1958,22 @@ class InferenceService:
             request_id = "stream-" + uuid.uuid4().hex
             started = time.time()
             ref = actor.generate_one.remote(
-                request_id, prompt_text, max_toks, token_queue
+                request_id, prompt_text, max_toks, token_queue,
+                payload.get("sampling"),
             )
+            # Issue #26: pick_actor() counted this dispatch in the
+            # load table; release exactly once when the generation
+            # resolves — on the normal path below, or in the
+            # disconnect observer (whichever gets there first).
+            released = [False]
+
+            def _release_once() -> None:
+                if not released[0]:
+                    released[0] = True
+                    _load_table.release(actor)
 
             stream_completed = [False]
+            deadline_hit = [False]
 
             async def _event_source_body():
                 first_at: float | None = None
@@ -1760,17 +1994,41 @@ class InferenceService:
                     os.environ.get("LLMOPS_STREAM_STALL_S", "120")
                 )
                 while True:
+                    # Issue #25: the client's remaining budget tightens
+                    # the stall bound — a deadline mid-stream aborts the
+                    # generation instead of streaming past the SLA.
+                    wait_s = stall_s
+                    remaining = deadline_policy.remaining_s(
+                        deadline_item, time.time())
+                    if remaining is not None:
+                        wait_s = min(wait_s, max(0.05, remaining))
                     try:
                         delta = await asyncio.wait_for(
-                            token_queue.get_async(), timeout=stall_s
+                            token_queue.get_async(), timeout=wait_s
                         )
                     except asyncio.TimeoutError:
-                        print(
-                            "[consumer] stream stalled "
-                            f"{stall_s:.0f}s waiting for a token; "
-                            "closing with the generation ref's outcome",
-                            flush=True,
-                        )
+                        if remaining is not None and (
+                            deadline_policy.is_expired(
+                                deadline_item, time.time())
+                        ):
+                            deadline_hit[0] = True
+                            EXPIRED.labels(stage="stream").inc()
+                            print(
+                                "[consumer] stream deadline exceeded "
+                                f"for {request_id}; aborting generation",
+                                flush=True,
+                            )
+                            try:
+                                actor.abort_generate.remote(request_id)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        else:
+                            print(
+                                "[consumer] stream stalled "
+                                f"{stall_s:.0f}s waiting for a token; "
+                                "closing with the generation ref's outcome",
+                                flush=True,
+                            )
                         break
                     if delta is None:
                         break
@@ -1784,6 +2042,11 @@ class InferenceService:
                     stats = ray.get(ref)
                 except Exception as exc:  # noqa: BLE001
                     stats = {"error": type(exc).__name__}
+                if deadline_hit[0]:
+                    # Keep whatever partial output the abort preserved,
+                    # but the outcome is the deadline, not a completion.
+                    stats = {**stats, "error": "DeadlineExceeded"}
+                _release_once()  # issue #26
                 stream_completed[0] = True
                 payload = {"done": True, "stats": stats}
                 if os.environ.get("LLMOPS_STREAM_DEBUG") == "1":
@@ -1797,7 +2060,11 @@ class InferenceService:
                     now = time.time()
                     write_result({
                         "request_id": request_id,
-                        "status": "completed" if "error" not in stats else "error:stream",
+                        "status": (
+                            "completed" if "error" not in stats else
+                            "error:DeadlineExceeded"
+                            if stats.get("error") == "DeadlineExceeded"
+                            else "error:stream"),
                         "output": stats.get("text", ""),
                         "latency_ms": round((now - started) * 1000.0, 3),
                         "batch_size": 1,
@@ -1850,6 +2117,8 @@ class InferenceService:
                                     f"{type(exc).__name__}",
                                     flush=True,
                                 )
+                            finally:
+                                _release_once()  # issue #26
 
                         threading.Thread(
                             target=_observe_stop,
@@ -1971,6 +2240,12 @@ class InferenceService:
             "[consumer] dispatch policy: "
             f"{os.environ.get('LLMOPS_DISPATCH_POLICY', 'priority')} "
             f"(aging {os.environ.get('LLMOPS_DISPATCH_AGING', '100')} chars/s)",
+            flush=True,
+        )
+        print(f"[consumer] routing: {_ROUTING}", flush=True)
+        print(
+            "[consumer] token budget: "
+            f"{self._token_budget.budget or 'disabled (count-only)'}",
             flush=True,
         )
         DATA_DIR.mkdir(parents=True, exist_ok=True)

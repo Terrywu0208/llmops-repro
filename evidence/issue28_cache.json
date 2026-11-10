@@ -1,0 +1,12 @@
+{
+  "issue": 28,
+  "feature": "Exact-match response cache at the gateway (/generate path): key = sha256(model_version | prompt | max_tokens | sampling) (app/cache_policy.py); only deterministic requests (temperature unset/0, sampling_policy.is_deterministic); in-memory LRU (LLMOPS_CACHE_SIZE=128) + TTL (LLMOPS_CACHE_TTL_S=300); lazy fill via /result observation; hit = fresh request_id with an already-completed result row + cached:true; sqlite failure on the hit path falls back to normal generation.",
+  "tests": "tests/test_cache_policy.py: 4 passed; full suite 69 passed",
+  "acceptance_live": {
+    "miss_then_hit": "1st submit accepted and generated; poll completed it and filled the cache; identical 2nd submit -> cached=true, status=completed immediately, result latency_ms 2.27, output byte-identical",
+    "non_deterministic_bypass": "same prompt with temperature=0.7 -> cached=false, accepted, generated for real",
+    "promotion_invalidates": "active_model.txt flipped to smollm2-135m-instruct (pointer only, no reload flag) -> same prompt missed and was served by the engine; the result row's version (qwen) != pending version (smollm2) so no poisoned store occurred; pointer restored -> original entry hit again (cached=true)",
+    "metrics": "gateway_cache_total{result=miss}=1, {result=store}=1, {result=hit}=1 after the first cycle",
+    "note": "the very first submit of the session took 58.6s end-to-end (queue state from preceding #29 tests); subsequent generations completed in seconds \u2014 the cache numbers above are unaffected (hit latency 2.27ms is gateway-side by construction)"
+  }
+}

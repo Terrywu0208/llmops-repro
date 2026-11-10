@@ -1,0 +1,42 @@
+{
+  "issue": 31,
+  "question": "OMP_NUM_THREADS/MKL_NUM_THREADS sweep (set together, as the profile does) on the production Qwen profile; conc4, n=4, rounds=2 medians (scripts/benchmark.py).",
+  "results": {
+    "omp1": {
+      "tok_s": 14.77,
+      "tpot_ms": 97.0,
+      "p50_s": 6.13,
+      "p95_s": 10.15,
+      "rss_gb": 3.98
+    },
+    "omp2": {
+      "tok_s": 16.47,
+      "tpot_ms": 87.6,
+      "p50_s": 5.59,
+      "p95_s": 9.11,
+      "rss_gb": 4.01
+    },
+    "omp3": {
+      "tok_s": 16.45,
+      "tpot_ms": 89.8,
+      "p50_s": 5.6,
+      "p95_s": 9.12,
+      "rss_gb": 3.94
+    },
+    "omp4": {
+      "tok_s": 16.45,
+      "tpot_ms": 87.7,
+      "p50_s": 5.6,
+      "p95_s": 9.12,
+      "rss_gb": 3.93
+    }
+  },
+  "verdict": "Keep 2 (the current profile value): 1 thread costs -10% tok/s; 3-4 add nothing on a 1.5-shared-CPU host. Constraint is the CPU quota, not the pool size.",
+  "incident_note": "The OMP2 arm's actor died silently after its benchmark (cause undetermined; no OOM signature in total RSS) and the consumer's dead-actor replacement rebuilt it; a queued smoke request completed after the replacement warmed (53.6s latency) \u2014 the #7/#8 machinery working as designed. The arm's benchmark data was already written and is unaffected.",
+  "raw": [
+    "evidence/bench_i31_omp1.json",
+    "evidence/bench_i31_omp2.json",
+    "evidence/bench_i31_omp3.json",
+    "evidence/bench_i31_omp4.json"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "issue": 29,
+  "feature": "Sampling parameters end-to-end: temperature / top_p / stop / seed / guided_json on POST /generate and /stream, normalised once in app/sampling_policy.py, embedded in the Kafka message / stream payload, re-normalised in the actor, mapped onto vLLM SamplingParams (seed + StructuredOutputsParams). Gateway validates before taking admission state; defaults reproduce the pre-#29 greedy sampler.",
+  "structured_output_probe": "vllm 0.33.0+cpu vllm/sampling_params.py: StructuredOutputsParams exists (json/regex/choice/grammar, mutually exclusive) and SamplingParams carries seed + structured_outputs -> guided JSON wired for real, not a documented gap.",
+  "tests": "tests/test_sampling_policy.py: 6 passed; full suite 65 passed",
+  "acceptance_live": {
+    "validation_422": {
+      "temperature_3": 422,
+      "top_p_0": 422,
+      "stop_with_non_string": 422
+    },
+    "seed_reproducibility": "temperature 0.8 + seed 42, same prompt twice -> byte-identical outputs",
+    "stop": "stop=['.'] on 'The capital of France is' -> output 'Paris' (truncated at the stop string)",
+    "guided_json": "schema {type: object, properties: {capital: string}, required: [capital]} -> raw output '{\"capital\": \"Paris\"}' parses as JSON with the required key"
+  }
+}
