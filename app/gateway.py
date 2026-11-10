@@ -114,6 +114,7 @@ GATEWAY_REJECTED_TOTAL = Counter(
 # impossible since issue #7, but belt and braces — cannot leak
 # admission capacity forever).
 _inflight: dict[str, float] = {}
+_draining = False  # issue #15: set at shutdown start; /generate -> 503
 _inflight_lock = asyncio.Lock()
 
 
@@ -181,7 +182,7 @@ producer = None  # AIOKafkaProducer, created in lifespan
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global producer
+    global producer, _draining
     from aiokafka import AIOKafkaProducer
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -197,6 +198,9 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        # Issue #15 graceful drain: refuse new work first, then stop
+        # the producer (aiokafka flushes queued publishes on stop).
+        _draining = True
         sweeper.cancel()
         await producer.stop()
         producer = None
@@ -266,12 +270,20 @@ async def health() -> dict:
         "producer_connected": producer is not None,
         "inflight": len(_inflight),
         "max_inflight": MAX_INFLIGHT,
+        "draining": _draining,
         "ts": time.time(),
     }
 
 
 @app.post("/generate", response_model=GenerateResponse, status_code=202)
 async def generate(req: GenerateRequest) -> GenerateResponse:
+    # Issue #15: while draining for shutdown, refuse new work cleanly
+    # instead of accepting requests the producer may never publish.
+    if _draining:
+        raise HTTPException(
+            status_code=503,
+            detail="gateway is draining for shutdown; retry shortly",
+        )
     request_id = uuid.uuid4().hex
     # Admission control (issue #10): past the cap, fail fast with a
     # retryable 429 instead of accepting work whose completion time

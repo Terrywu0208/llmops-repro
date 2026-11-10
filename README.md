@@ -223,6 +223,15 @@ loopback and need no keys.**
 
 ## Quickstart
 
+**Fresh machine / wiped VM: one command rebuilds everything**
+(venvs, pinned infra binaries, the IPv6 shim, models and the W8A8
+serving artifact) — see [REBUILD.md](REBUILD.md):
+
+```bash
+scripts/bootstrap.sh           # rebuild environment (idempotent)
+scripts/bootstrap.sh --start   # rebuild + launch the Qwen stack
+```
+
 Prerequisites: Python 3.12, a JRE (Kafka), and the infra binaries
 (Kafka 3.8.1, Prometheus, Jaeger, Grafana) placed under `infra/`
 (layout described in `ARCHITECTURE.md`).

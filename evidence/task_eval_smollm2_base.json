@@ -1,0 +1,80 @@
+{
+  "model": "smollm2-135m-instruct",
+  "total": 12,
+  "passed": 9,
+  "pass_rate": 0.75,
+  "per_task": [
+    {
+      "id": "capital-france",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "The capital of France is Paris."
+    },
+    {
+      "id": "capital-japan",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "The capital of Japan is Tokyo."
+    },
+    {
+      "id": "shakespeare",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "The play \"Romeo and Juliet\" by William Shakespeare is the work of the English playwright William Shakespeare."
+    },
+    {
+      "id": "arithmetic",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "17 + 25 = 42"
+    },
+    {
+      "id": "translate-spanish",
+      "type": "contains",
+      "passed": false,
+      "output_excerpt": "'Good morning' in Spanish is 'Hola'"
+    },
+    {
+      "id": "photosynthesis-gas",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "Plants absorb the gas carbon dioxide from the air through a process called photosynthesis. This process involves the conversion of carbon dioxide into glucose a"
+    },
+    {
+      "id": "gold-symbol",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "The chemical symbol for gold is Au."
+    },
+    {
+      "id": "primary-color",
+      "type": "contains",
+      "passed": false,
+      "output_excerpt": "The primary color is usually white, but it can also be a neutral color like"
+    },
+    {
+      "id": "json-capital",
+      "type": "json",
+      "passed": true,
+      "output_excerpt": "{\n  \"city\": \"Berlin\",\n  \"country\": \"Germany\"\n}"
+    },
+    {
+      "id": "json-person",
+      "type": "json",
+      "passed": true,
+      "output_excerpt": "{\n  \"age\": 30,\n  \"city\": \"Paris\"\n}"
+    },
+    {
+      "id": "count-seasons",
+      "type": "count",
+      "passed": true,
+      "output_excerpt": "Here are the four seasons:\n\nSpring: April, May, June\nSummer: July, August, September\nAutumn: November, December\nWinter: January, February, March"
+    },
+    {
+      "id": "count-numbers",
+      "type": "count",
+      "passed": false,
+      "output_excerpt": "1. 1\n2. 2\n3. 3\n4. 4\n5. 5\n\nI hope this helps!"
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "model": "qwen2.5-1.5b-instruct-v2",
+  "total": 12,
+  "passed": 12,
+  "pass_rate": 1.0,
+  "per_task": [
+    {
+      "id": "capital-france",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "The capital of France is Paris."
+    },
+    {
+      "id": "capital-japan",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "The capital of Japan is Tokyo."
+    },
+    {
+      "id": "shakespeare",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "Romeo and Juliet was written by William Shakespeare."
+    },
+    {
+      "id": "arithmetic",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "42"
+    },
+    {
+      "id": "translate-spanish",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "Buenos d\u00edas"
+    },
+    {
+      "id": "photosynthesis-gas",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "Plants absorb carbon dioxide (CO2) from the air during photosynthesis."
+    },
+    {
+      "id": "gold-symbol",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "Au"
+    },
+    {
+      "id": "primary-color",
+      "type": "contains",
+      "passed": true,
+      "output_excerpt": "Red"
+    },
+    {
+      "id": "json-capital",
+      "type": "json",
+      "passed": true,
+      "output_excerpt": "{\n  \"city\": \"Berlin\",\n  \"country\": \"Germany\"\n}"
+    },
+    {
+      "id": "json-person",
+      "type": "json",
+      "passed": true,
+      "output_excerpt": "```json\n{\n  \"age\": 30,\n  \"city\": \"Paris\"\n}\n```"
+    },
+    {
+      "id": "count-seasons",
+      "type": "count",
+      "passed": true,
+      "output_excerpt": "Spring  \nSummer  \nAutumn  \nWinter"
+    },
+    {
+      "id": "count-numbers",
+      "type": "count",
+      "passed": true,
+      "output_excerpt": "1\n\n2\n\n3\n\n4\n\n5"
+    }
+  ]
+}

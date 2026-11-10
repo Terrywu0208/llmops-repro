@@ -1,0 +1,104 @@
+[
+  {
+    "concurrency": 1,
+    "n_per_round": 12,
+    "rounds": [
+      {
+        "round": 1,
+        "sent": 12,
+        "succeeded": 12,
+        "failed": 0,
+        "wall_s": 76.31,
+        "req_per_s": 0.157,
+        "output_tokens": 666,
+        "tokens_per_s": 8.73,
+        "latency_p50_s": 6.28,
+        "latency_p95_s": 12.16,
+        "latency_p99_s": 14.18,
+        "errors": [],
+        "suspected_contention": false
+      },
+      {
+        "round": 2,
+        "sent": 12,
+        "succeeded": 12,
+        "failed": 0,
+        "wall_s": 72.76,
+        "req_per_s": 0.165,
+        "output_tokens": 666,
+        "tokens_per_s": 9.15,
+        "latency_p50_s": 6.04,
+        "latency_p95_s": 12.08,
+        "latency_p99_s": 13.12,
+        "errors": [],
+        "suspected_contention": false
+      }
+    ],
+    "req_per_s_median": 0.161,
+    "tokens_per_s_median": 8.94,
+    "req_per_s_median_clean": 0.161,
+    "tokens_per_s_median_clean": 8.94,
+    "contention_flagged_rounds": [],
+    "latency_p50_s_median": 6.16,
+    "latency_p95_s_median": 12.12,
+    "latency_p99_s_median": 13.65,
+    "all_succeeded": true,
+    "server_split_median_ms": {
+      "queue_wait_ms": 49.915,
+      "ttft_ms": 369.152,
+      "gen_ms": 5718.212,
+      "tpot_ms": 86.298
+    }
+  },
+  {
+    "concurrency": 4,
+    "n_per_round": 12,
+    "rounds": [
+      {
+        "round": 1,
+        "sent": 12,
+        "succeeded": 12,
+        "failed": 0,
+        "wall_s": 25.3,
+        "req_per_s": 0.474,
+        "output_tokens": 666,
+        "tokens_per_s": 26.32,
+        "latency_p50_s": 8.05,
+        "latency_p95_s": 16.1,
+        "latency_p99_s": 16.14,
+        "errors": [],
+        "suspected_contention": false
+      },
+      {
+        "round": 2,
+        "sent": 12,
+        "succeeded": 12,
+        "failed": 0,
+        "wall_s": 25.18,
+        "req_per_s": 0.477,
+        "output_tokens": 666,
+        "tokens_per_s": 26.45,
+        "latency_p50_s": 7.04,
+        "latency_p95_s": 15.07,
+        "latency_p99_s": 16.09,
+        "errors": [],
+        "suspected_contention": false
+      }
+    ],
+    "req_per_s_median": 0.475,
+    "tokens_per_s_median": 26.385,
+    "req_per_s_median_clean": 0.475,
+    "tokens_per_s_median_clean": 26.385,
+    "contention_flagged_rounds": [],
+    "latency_p50_s_median": 7.545,
+    "latency_p95_s_median": 15.585,
+    "latency_p99_s_median": 16.115,
+    "all_succeeded": true,
+    "server_split_median_ms": {
+      "queue_wait_ms": 59.927,
+      "ttft_ms": 521.983,
+      "gen_ms": 6762.302,
+      "tpot_ms": 112.291
+    }
+  }
+]

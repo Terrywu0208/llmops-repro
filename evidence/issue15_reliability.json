@@ -1,0 +1,129 @@
+{
+  "poison_dlq": {
+    "poison_request_id": "i15-poison-1",
+    "poison_row": [
+      "error:RayTaskError(VLLMValidationError)",
+      "smollm2-135m-instruct-v6"
+    ],
+    "dlq_record": {
+      "request_id": "i15-poison-1",
+      "prompt": "hello",
+      "max_tokens": -5,
+      "attempts": 3,
+      "last_status": "error:RayTaskError(VLLMValidationError)",
+      "last_error": "RayTaskError(VLLMValidationError) \u001b[36mray::InferenceActor.generate_one()\u001b[39m (pid=5366, ip=127.0.0.1, actor_id=c5486c8d6eaa2fc6431ac11202000000, repr=<consumer.InferenceActor object at 0x72155c74a240>)\n  File \"/usr/lib/python3.12/concurrent/futures/_base.py\", line 449, in result\n    return self.__get_result()\n           ^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/concurrent/futures/_base.py\", line 401, in __get_result\n    raise self._exception\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/hatch/workspace/llmops-repro/app/consumer.py\", line 435, in generate_one\n    params = SamplingParams(max_tokens=int(max_tokens), temperature=0.0)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/hatch/workspace/llmops-repro/.venv/lib/python3.12/site-packages/vllm/sampling_params.py\", line 603, in __post_init__\n    self._verify_args()\n  File \"/home/hatch/workspace/llmops-repro/.venv/lib/python3.12/site-packages/vllm/sampling_params.py\", line 692, in _verify_args\n    raise VLLMValidationError(\nvllm.exceptions.VLLMValidationError: max_tokens must be at least 1, got -5. (parameter=max_tokens, value=-5)",
+      "model_version": "smollm2-135m-instruct-v6",
+      "failed_at": 1794265066.2567368,
+      "dlq_reason": "attempts_exhausted"
+    },
+    "healthy_request_id": "c3958d895da94aef8f64f3f2056f1567",
+    "healthy_row": [
+      "completed",
+      "smollm2-135m-instruct-v6"
+    ],
+    "passed": true
+  },
+  "generation_timeout": {
+    "request_id": "4b3af186b9624df3a09b7a0015b8cf2d",
+    "gen_timeout_s": 10,
+    "max_tokens": 512,
+    "terminal_row": [
+      "error:GenerationTimeout"
+    ],
+    "terminal_after_s": 33.2,
+    "dlq_record": {
+      "attempts": 3,
+      "last_status": "error:GenerationTimeout",
+      "last_error": "GenerationTimeout: exceeded 10s; engine request aborted and dispatcher slot freed",
+      "dlq_reason": "attempts_exhausted"
+    },
+    "passed": true
+  },
+  "graceful_drain_attempt1_blocked_by_ray_glog": {
+    "consumer_pid": 6540,
+    "submitted": 6,
+    "completed_after_sigterm": 0,
+    "rows": {
+      "bf19b1b32aac4a6d9697edcde5c39893": null,
+      "c33762549b7847159db646ececaedfbc": null,
+      "903befc327a149beb0c2add90ba3aebd": null,
+      "9a009e1a748b4acaa6a0fc9fc7471f83": null,
+      "d88e4a37d4b14fa48068e36bd4dab2e5": null,
+      "643f3dfa9cb84e78b18d66509e5b252f": null
+    },
+    "consumer_exit_seconds_after_sigterm": 4.00055193901062,
+    "passed": false
+  },
+  "graceful_drain_attempt2_signal_storm": {
+    "consumer_pid": 7601,
+    "submitted": 6,
+    "completed_after_sigterm": 6,
+    "rows": {
+      "d95809d041b4431c8ca157b91633f9d2": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "a0382fd3f58642159cb4716abe79e567": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "40836fa91b984ab1955bc90bdc113ae8": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "01ba184a3dee48b384849f129d548b68": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "b25c4eae30a643fa8ac51ae7bcb520af": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "7df789a5636541b390f146a48249d7bf": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ]
+    },
+    "consumer_exit_seconds_after_sigterm": 34.00379300117493,
+    "passed": true
+  },
+  "graceful_drain": {
+    "consumer_pid": 8134,
+    "submitted": 6,
+    "completed_after_sigterm": 6,
+    "rows": {
+      "bfc96387a879494c8acde7d65bce1d76": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "a9f481eca3f34cb1b4bdc4095541005a": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "e81a0aa0ccc940f5a1a5d6ff17a8aa3d": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "9b0ea50d70fd4f3ebfe750c76d97244f": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "d8f54d37c09948838702e9ae3955eb8f": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ],
+      "e46348987b704896bf5f78d67a56dfa8": [
+        "completed",
+        "smollm2-135m-instruct-v6"
+      ]
+    },
+    "consumer_exit_seconds_after_sigterm": 31.00620412826538,
+    "passed": true
+  },
+  "gateway_drain": {
+    "method": "POST /generate every 0.3s across a SIGTERM to the gateway",
+    "observed": "7x 202 before the signal, then connection failures; no 503 seen",
+    "interpretation": "uvicorn closes the listening socket at shutdown start, so the network-edge behavior is connection-refused; the app-level _draining flag (503) remains as an in-process second line of defense for already-accepted work, and /health exposes draining state for a load balancer to act on (issue #14 scope)",
+    "gateway_exited_cleanly": true
+  }
+}

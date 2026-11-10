@@ -1,0 +1,65 @@
+{
+  "phases": {
+    "A_healthy_candidate": {
+      "incumbent": "smollm2-135m-instruct-v6",
+      "candidate": "smollm2-135m-instruct-v5",
+      "decision": "promoted",
+      "reason": "healthy",
+      "stats": {
+        "stable": {
+          "total": 94,
+          "errors": 0,
+          "error_rate": 0.0,
+          "p95_latency_s": 2.3009
+        },
+        "canary": {
+          "total": 18,
+          "errors": 0,
+          "error_rate": 0.0,
+          "p95_latency_s": 1.4846
+        }
+      },
+      "versions_during_canary": {
+        "smollm2-135m-instruct-v5|completed": 165,
+        "smollm2-135m-instruct-v6|completed": 99
+      },
+      "versions_after": [
+        "smollm2-135m-instruct-v5"
+      ],
+      "completed_after": 6
+    },
+    "B_broken_candidate": {
+      "incumbent": "smollm2-135m-instruct-v5",
+      "candidate": "broken-candidate",
+      "decision": "rolled_back",
+      "reason": "warmup_failed:RayTaskError",
+      "stable_completed_during": 8,
+      "stable_versions_during": [
+        "smollm2-135m-instruct-v5"
+      ],
+      "active_model_restored": true
+    }
+  },
+  "verdict": {
+    "phase_a_promoted": true,
+    "phase_a_both_cohorts_served": true,
+    "phase_a_full_cutover": true,
+    "phase_b_rolled_back": true,
+    "phase_b_stable_unaffected": true,
+    "phase_b_active_restored": true
+  },
+  "design": {
+    "routing": "crc32(request_id) % 100 < LLMOPS_CANARY_PERCENT (default 0 = disabled, legacy direct rebuild); retries keep the same cohort because the assignment is a pure function of request_id",
+    "decision": "app/canary_policy.evaluate_canary: promote when healthy after >= min_samples terminal canary outcomes; rollback on error-rate delta > 0.10 or p95 ratio > 2.0 with a 0.25s absolute floor; warmup failure and data/canary_abort.flag roll back immediately",
+    "accounting": "cohort stats are recorded exactly once per request, at its terminal outcome in _finish; Prometheus: inference_cohort_requests_total{cohort,outcome}, inference_cohort_latency_seconds{cohort}, inference_canary_active, inference_canary_decisions_total{decision,reason}",
+    "served_version_fix": "results are now labeled with the model that actually served the request (recorded at dispatch), not whatever active_model.txt names at finish time - during canaries and zero-downtime reloads those routinely differ (smollm2-135m-instruct-v5|completed rows during the window prove real canary serving)",
+    "promotion_path": "promote = the issue #8 zero-downtime rebuild_pool onto the candidate; rollback = kill canary actors + restore active_model.txt to the incumbent"
+  },
+  "environment_findings": [
+    "First attempts used the default multiproc vLLM topology: two concurrent engines drove total RSS to ~5.75 GB and the Workers kept dying ('Executor failed' / EngineDeadError, plus one SIGILL during a candidate build at 18:51 followed by a sandbox VM replacement that killed the whole stack). Candidate warmup under traffic took 275.5s vs 103.7s idle.",
+    "The live verification therefore ran both engines in the issue #19 in-process topology (LLMOPS_ENGINE_MODE=inproc, executor uni, KV 64 MB, max_num_seqs 4): stable warmup 29.7s, total RSS ~3.45 GB during the canary, latencies back to ~1.5-2.3s p95. A canary doubles engine residency, so on this host it needs the in-process topology even at 135M scale.",
+    "versions_during_canary counts all rows since the trigger, so it includes post-promotion v5 traffic; the controller's own cohort counters (94 stable / 18 canary terminal outcomes) are the precise split during evaluation.",
+    "Fate-sharing limitation, recorded honestly: the canary controller lives inside the consumer process, so a consumer-level crash (as in the 18:51 incident) takes the evaluation with it; production designs isolate the canary controller from the serving process."
+  ],
+  "unit_tests": "tests/test_canary_policy.py: 9 tests (stable cohort assignment, percent split, min-samples wait, healthy promote, error-rate rollback, tolerance, p95 rollback, p95 noise floor, missing stable baseline); full suite 24/24 passing"
+}

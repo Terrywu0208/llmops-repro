@@ -54,11 +54,18 @@ try:
 except Exception:  # noqa: BLE001
     from gate_policy import evaluate_gate  # type: ignore[no-redef]
 
+# Issue #17: task-level gate (deterministic task suite, app/task_eval.py).
+try:
+    from app.task_eval import load_tasks, run_suite, task_gate_ok
+except Exception:  # noqa: BLE001
+    from task_eval import load_tasks, run_suite, task_gate_ok  # type: ignore[no-redef]
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = BASE_DIR / "models"
 DATA_DIR = BASE_DIR / "data"
 LOGS_DIR = BASE_DIR / "logs"
-HF_BASE_MODEL = MODELS_DIR / "smollm2-135m-instruct"
+HF_BASE_MODEL = Path(
+    os.environ.get("LLMOPS_HF_BASE") or (MODELS_DIR / "smollm2-135m-instruct"))
 TINY_BASE_MODEL = MODELS_DIR / "tiny-gpt2"
 CORPUS_CANDIDATES = [DATA_DIR / "corpus_shifted.txt", DATA_DIR / "corpus.txt"]
 ACTIVE_MODEL_FILE = DATA_DIR / "active_model.txt"
@@ -97,6 +104,18 @@ FORGET_TOLERANCE = 1.20  # original-domain perplexity may grow at most 20%
 # eval sizes again.
 INCUMBENT_TOLERANCE = 1.015       # new-domain vs incumbent: 1.5%
 INCUMBENT_FORGET_TOLERANCE = 1.025  # original-domain vs incumbent: 2.5%
+# Issue #17: perplexity alone cannot see a candidate that lost the
+# ability to follow instructions, emit JSON or answer facts. The task
+# gate runs the fixed deterministic suite in data/eval_tasks.jsonl on
+# base and candidate; the candidate may fail at most
+# TASK_EVAL_MAX_REGRESSION more tasks than the base. Disable with
+# LLMOPS_TASK_EVAL=0. If the suite file is absent the gate is skipped;
+# if the suite exists but evaluation errors, the gate fails closed —
+# a gate that cannot run must not promote.
+TASK_EVAL_ENABLED = os.environ.get("LLMOPS_TASK_EVAL", "1") != "0"
+TASK_EVAL_MAX_REGRESSION = int(
+    os.environ.get("LLMOPS_TASK_EVAL_MAX_REGRESSION", "1"))
+TASKS_FILE = DATA_DIR / "eval_tasks.jsonl"
 ORIG_CORPUS = DATA_DIR / "corpus.txt"
 LORA_R = 8
 LORA_ALPHA = 16
@@ -268,7 +287,16 @@ def run_training(trigger: dict | None = None) -> Path:
     use_lora = base == HF_BASE_MODEL
     method = "lora" if use_lora else "full"
     lr = LORA_LR if use_lora else FULLFT_LR
-    registry_name = "llmops-smollm2" if use_lora else "llmops-tiny-gpt2"
+    if not use_lora:
+        registry_name = "llmops-tiny-gpt2"
+    else:
+        # Issue #19: the registry lineage follows the base model
+        # (env override wins; known bases keep their established
+        # registry names).
+        registry_name = os.environ.get("LLMOPS_REGISTRY_NAME") or {
+            "smollm2-135m-instruct": "llmops-smollm2",
+            "qwen2.5-1.5b-instruct": "llmops-qwen25",
+        }.get(base.name, "llmops-" + base.name)
 
     device = torch.device("cpu")
     log(f"training start trigger={trigger} base={base} method={method} device=cpu")
@@ -402,49 +430,123 @@ def run_training(trigger: dict | None = None) -> Path:
                 ACTIVE_MODEL_FILE.read_text(encoding="utf-8").strip())
     except Exception:  # noqa: BLE001
         incumbent_path = None
+    same_lineage = (
+        incumbent_path is not None
+        and (incumbent_path == base
+             or incumbent_path.name.startswith(base.name + "-v"))
+    )
     if incumbent_path is not None and incumbent_path.exists() \
-            and incumbent_path != out_dir:
+            and incumbent_path != out_dir and not same_lineage:
+        # Issue #19: perplexity is only comparable within one model
+        # lineage — a different tokenizer tokenizes the eval lines
+        # differently, so a cross-lineage incumbent comparison would
+        # be meaningless. The dual gate vs the base decides.
+        log(
+            f"eval: incumbent gate SKIPPED — incumbent "
+            f"({incumbent_path.name}) is a different lineage than "
+            f"base ({base.name}); cross-tokenizer perplexity is not "
+            "comparable"
+        )
+    if incumbent_path is not None and incumbent_path.exists() \
+            and incumbent_path != out_dir and same_lineage:
         del model  # free the candidate before loading the incumbent
-        inc_model = AutoModelForCausalLM.from_pretrained(
-            str(incumbent_path))
-        inc_model.to(device)
-        inc_tok = AutoTokenizer.from_pretrained(str(incumbent_path))
-        if inc_tok.pad_token is None:
-            inc_tok.pad_token = inc_tok.eos_token
-        ppl_inc_new = _perplexity(inc_model, inc_tok, eval_lines, device)
-        ppl_inc_orig = (
-            _perplexity(inc_model, inc_tok, orig_eval_lines, device)
-            if orig_eval_lines else float("nan")
-        )
-        del inc_model
-        _verdict = evaluate_gate(
-            candidate_new=ppl_after,
-            base_new=ppl_before,
-            candidate_orig=ppl_orig_after,
-            base_orig=ppl_orig_before,
-            incumbent_new=ppl_inc_new,
-            incumbent_orig=ppl_inc_orig,
-            has_orig_eval=bool(orig_eval_lines),
-            forget_tolerance=FORGET_TOLERANCE,
-            incumbent_tolerance=INCUMBENT_TOLERANCE,
-            incumbent_forget_tolerance=INCUMBENT_FORGET_TOLERANCE,
-        )
-        inc_adapt_ok = bool(_verdict.incumbent_adaptation_ok)
-        inc_forget_ok = bool(_verdict.incumbent_forgetting_ok)
-        log(
-            f"eval: incumbent ({incumbent_path.name}) perplexity "
-            f"new-domain = {ppl_inc_new:.2f}, original = {ppl_inc_orig:.2f}"
-        )
-        log(
-            f"eval: candidate vs incumbent -> adaptation "
-            f"{'OK' if inc_adapt_ok else 'FAIL'} "
-            f"(candidate {ppl_after:.2f}, limit "
-            f"{ppl_inc_new * INCUMBENT_TOLERANCE:.2f}), forgetting "
-            f"{'OK' if inc_forget_ok else 'FAIL'}"
-        )
-        gate_passed = _verdict.passed
-        log(f"eval: full gate (dual + incumbent) "
-            f"{'PASSED' if gate_passed else 'REJECTED'}")
+        inc_loaded = False
+        try:
+            inc_model = AutoModelForCausalLM.from_pretrained(
+                str(incumbent_path))
+            inc_model.to(device)
+            inc_tok = AutoTokenizer.from_pretrained(str(incumbent_path))
+            if inc_tok.pad_token is None:
+                inc_tok.pad_token = inc_tok.eos_token
+            ppl_inc_new = _perplexity(inc_model, inc_tok, eval_lines, device)
+            ppl_inc_orig = (
+                _perplexity(inc_model, inc_tok, orig_eval_lines, device)
+                if orig_eval_lines else float("nan")
+            )
+            del inc_model
+            inc_loaded = True
+        except Exception as inc_exc:  # noqa: BLE001
+            # Issue #17 hardening: an incumbent that cannot be loaded
+            # for evaluation (e.g. a quantized serving artifact whose
+            # format this transformers build cannot read) must not
+            # crash the whole training run. Skip the incumbent gate
+            # with a loud log; the dual gate vs the base still decides.
+            log(
+                f"eval: incumbent gate SKIPPED — incumbent "
+                f"({incumbent_path.name}) could not be evaluated "
+                f"({type(inc_exc).__name__}: {inc_exc}); the dual "
+                "gate vs the base decides"
+            )
+        if inc_loaded:
+            _verdict = evaluate_gate(
+                candidate_new=ppl_after,
+                base_new=ppl_before,
+                candidate_orig=ppl_orig_after,
+                base_orig=ppl_orig_before,
+                incumbent_new=ppl_inc_new,
+                incumbent_orig=ppl_inc_orig,
+                has_orig_eval=bool(orig_eval_lines),
+                forget_tolerance=FORGET_TOLERANCE,
+                incumbent_tolerance=INCUMBENT_TOLERANCE,
+                incumbent_forget_tolerance=INCUMBENT_FORGET_TOLERANCE,
+            )
+            inc_adapt_ok = bool(_verdict.incumbent_adaptation_ok)
+            inc_forget_ok = bool(_verdict.incumbent_forgetting_ok)
+            log(
+                f"eval: incumbent ({incumbent_path.name}) perplexity "
+                f"new-domain = {ppl_inc_new:.2f}, original = {ppl_inc_orig:.2f}"
+            )
+            log(
+                f"eval: candidate vs incumbent -> adaptation "
+                f"{'OK' if inc_adapt_ok else 'FAIL'} "
+                f"(candidate {ppl_after:.2f}, limit "
+                f"{ppl_inc_new * INCUMBENT_TOLERANCE:.2f}), forgetting "
+                f"{'OK' if inc_forget_ok else 'FAIL'}"
+            )
+            gate_passed = _verdict.passed
+            log(f"eval: full gate (dual + incumbent) "
+                f"{'PASSED' if gate_passed else 'REJECTED'}")
+
+    # --- gate 4 (issue #17): task-level eval, candidate vs base -------
+    task_base_passed = -1
+    task_cand_passed = -1
+    task_total = 0
+    task_ok = True
+    if TASK_EVAL_ENABLED and TASKS_FILE.exists():
+        try:
+            del model  # candidate is saved in out_dir; free the RAM
+        except Exception:  # noqa: BLE001 - already freed by gate 3
+            pass
+        import gc as _gc
+
+        _gc.collect()
+        try:
+            _tasks = load_tasks(TASKS_FILE)
+            task_total = len(_tasks)
+            _cand_suite = run_suite(out_dir, _tasks, log=log)
+            _base_suite = run_suite(base, _tasks, log=log)
+            task_cand_passed = _cand_suite["passed"]
+            task_base_passed = _base_suite["passed"]
+            task_ok = task_gate_ok(
+                task_cand_passed, task_base_passed,
+                TASK_EVAL_MAX_REGRESSION)
+            log(
+                f"eval: task suite candidate {task_cand_passed}/"
+                f"{task_total} vs base {task_base_passed}/{task_total} "
+                f"(allowed regression {TASK_EVAL_MAX_REGRESSION}) "
+                f"-> task gate {'OK' if task_ok else 'FAIL'}"
+            )
+            gate_passed = gate_passed and task_ok
+        except Exception as task_exc:  # noqa: BLE001
+            task_ok = False
+            gate_passed = False
+            log(
+                f"eval: task gate ERROR ({type(task_exc).__name__}: "
+                f"{task_exc}); failing closed — no promotion"
+            )
+    elif TASK_EVAL_ENABLED:
+        log("eval: task gate skipped — no suite file at "
+            "data/eval_tasks.jsonl")
 
     losses = step_series["train_loss"]
     params = {
@@ -478,6 +580,10 @@ def run_training(trigger: dict | None = None) -> Path:
         "ppl_incumbent_orig": round(ppl_inc_orig, 3),
         "gate_incumbent_adaptation_ok": 1.0 if inc_adapt_ok else 0.0,
         "gate_incumbent_forgetting_ok": 1.0 if inc_forget_ok else 0.0,
+        "task_base_passed": float(task_base_passed),
+        "task_candidate_passed": float(task_cand_passed),
+        "task_total": float(task_total),
+        "gate_task_ok": 1.0 if task_ok else 0.0,
         "gate_passed": 1.0 if gate_passed else 0.0,
     }
     _mlflow_finish(

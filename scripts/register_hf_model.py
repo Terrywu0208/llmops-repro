@@ -12,9 +12,19 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MODEL_DIR = PROJECT_ROOT / "models" / "smollm2-135m-instruct"
+# Issue #19: parameterizable so other HF bases (e.g. Qwen2.5-1.5B) can
+# be registered the same way; defaults keep the original SmolLM2 use.
+import os
+
+MODEL_DIR = Path(
+    os.environ.get("LLMOPS_REGISTER_DIR")
+    or (PROJECT_ROOT / "models" / "smollm2-135m-instruct"))
 TRACKING_URI = "http://localhost:5000"
-REGISTERED_NAME = "llmops-smollm2"
+REGISTERED_NAME = os.environ.get("LLMOPS_REGISTER_NAME", "llmops-smollm2")
+RUN_NAME = os.environ.get(
+    "LLMOPS_REGISTER_RUN", f"register-{MODEL_DIR.name}-base")
+HF_ID = os.environ.get(
+    "LLMOPS_REGISTER_HF_ID", "HuggingFaceTB/SmolLM2-135M-Instruct")
 
 
 def main() -> int:
@@ -35,15 +45,15 @@ def main() -> int:
     if exp is not None:
         runs = client.search_runs(
             [exp.experiment_id],
-            filter_string="attributes.run_name = 'register-smollm2-base'",
+            filter_string=f"attributes.run_name = '{RUN_NAME}'",
             max_results=1,
         )
         if runs:
             run_id = runs[0].info.run_id
     if run_id is None:
         mlflow.set_experiment("llmops-platform")
-        with mlflow.start_run(run_name="register-smollm2-base") as run:
-            mlflow.log_param("base_model", "HuggingFaceTB/SmolLM2-135M-Instruct")
+        with mlflow.start_run(run_name=RUN_NAME) as run:
+            mlflow.log_param("base_model", HF_ID)
             mlflow.log_param("source", "huggingface hub download (local copy)")
             mlflow.log_artifacts(str(MODEL_DIR), artifact_path="model")
             run_id = run.info.run_id
