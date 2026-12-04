@@ -1,0 +1,65 @@
+{
+  "kind": "derived evidence index; raw source files are linked by name",
+  "host": {
+    "cpu_model": "Intel(R) Core(TM) Ultra 7 355",
+    "logical_cpus_visible_in_wsl": 8,
+    "note": "WSL-reported CPU count, not an independently verified physical-core count"
+  },
+  "quantization": {
+    "model": "SmolLM2-135M-Instruct",
+    "metric": "offline fixed-work output tokens per second",
+    "rounds_per_arm": 3,
+    "summary": "median across rounds",
+    "base_initial_rounds": [
+      94.5934654400341,
+      95.08587248416138,
+      90.26675183753223
+    ],
+    "w8a8_rounds": [
+      156.6280119175057,
+      160.18434484951914,
+      146.6364035402232
+    ],
+    "base_repeat_rounds": [
+      100.45015020096585,
+      95.31419876792364,
+      95.41057028904534
+    ],
+    "base_repeat_median": 95.41057028904534,
+    "w8a8_median": 156.6280119175057,
+    "base_weight_bytes": 269060552,
+    "w8a8_weight_bytes": 163226688,
+    "sources": [
+      "smollm2_base_fixed_offline.json",
+      "smollm2_w8a8_fixed_offline.json",
+      "smollm2_base_fixed_repeat_offline.json"
+    ],
+    "size_source": "stat of locally generated model.safetensors files; not recorded in raw benchmark JSON"
+  },
+  "synthetic_retraining": {
+    "run_id": "7a8ba66199484d6ab2f1eb98b8f03bdf",
+    "status": "FINISHED",
+    "base_perplexity": 567.14,
+    "candidate_perplexity": 386.8,
+    "shifted_holdout_lines": 32,
+    "base_tasks_passed": 10,
+    "candidate_tasks_passed": 10,
+    "task_total": 12,
+    "sources": [
+      "synthetic_retrain_mlflow_run.json",
+      "synthetic_retrain_run.log"
+    ],
+    "note": "Synthetic corpus; the separately measured 9/12 results compare original versus W8A8 in vLLM."
+  },
+  "gateway": {
+    "concurrency": 4,
+    "requests_per_round": 8,
+    "rounds": 3,
+    "req_per_s_median": 0.98,
+    "latency_p50_s_median": 3.07,
+    "latency_p95_s_median": 5.09,
+    "all_succeeded": true,
+    "source": "bench_local_omp2_repeat.json",
+    "note": "End-to-end gateway benchmark, cache off; one-second polling and eight requests per round limit precision."
+  }
+}

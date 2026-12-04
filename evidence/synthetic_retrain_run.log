@@ -1,0 +1,20 @@
+2026-12-04 09:07:30 trigger received: {'source': 'synthetic-demo', 'reason': 'workflow-validation'}
+2026-12-04 09:07:36 corpus: /app/data/corpus_shifted.txt (96 lines)
+2026-12-04 09:07:40 eval: base perplexity on held-out shifted lines = 567.14
+2026-12-04 09:07:43 eval: base perplexity on original-domain lines = 896.46
+2026-12-04 09:08:04 eval: retrained perplexity new-domain = 386.80 (base 567.14) -> adaptation OK
+2026-12-04 09:08:04 eval: retrained perplexity original-domain = 847.57 (base 896.46, limit 1075.75) -> forgetting OK
+2026-12-04 09:08:11 eval: incumbent (smollm2-135m-instruct) perplexity new-domain = 567.14, original = 896.46
+2026-12-04 09:08:28 eval: task suite candidate 10/12 vs base 10/12 (allowed regression 1) -> task gate OK
+2026-12-04 09:08:41 mlflow: logged run 7a8ba66199484d6ab2f1eb98b8f03bdf to http://mlflow:5000
+2026-12-04 09:08:41 training done -> /app/models/smollm2-135m-instruct-v2 PROMOTED; active_model updated, reload flag touched
+2026-12-04 09:29:47 trigger received: {'drift_detected': True, 'drift_share': 0.75, 'n_rows': 60, 'ts': 1796376584.3890214, 'source': 'synthetic', 'reason': 'data_drift'}
+2026-12-04 09:29:53 corpus: /app/data/corpus_shifted.txt (96 lines)
+2026-12-04 09:29:56 eval: base perplexity on held-out shifted lines = 567.14
+2026-12-04 09:29:59 eval: base perplexity on original-domain lines = 896.46
+2026-12-04 09:30:23 eval: retrained perplexity new-domain = 379.76 (base 567.14) -> adaptation OK
+2026-12-04 09:30:23 eval: retrained perplexity original-domain = 852.16 (base 896.46, limit 1075.75) -> forgetting OK
+2026-12-04 09:30:29 eval: incumbent (smollm2-135m-instruct-v2) perplexity new-domain = 386.80, original = 847.57
+2026-12-04 09:30:48 eval: task suite candidate 10/12 vs base 10/12 (allowed regression 1) -> task gate OK
+2026-12-04 09:31:01 mlflow: logged run 7dccb865731b436886a4048ca9e5045a to http://mlflow:5000
+2026-12-04 09:31:01 training done -> /app/models/smollm2-135m-instruct-v3 PROMOTED; active_model updated, reload flag touched

@@ -1,0 +1,240 @@
+{
+  "run": {
+    "info": {
+      "run_uuid": "7a8ba66199484d6ab2f1eb98b8f03bdf",
+      "experiment_id": "2",
+      "run_name": "retrain-smollm2-135m-instruct-v2",
+      "user_id": "root",
+      "status": "FINISHED",
+      "start_time": 1796375308991,
+      "end_time": 1796375321187,
+      "artifact_uri": "/app/data/mlflow-artifacts/2/7a8ba66199484d6ab2f1eb98b8f03bdf/artifacts",
+      "lifecycle_stage": "active",
+      "run_id": "7a8ba66199484d6ab2f1eb98b8f03bdf"
+    },
+    "data": {
+      "metrics": [
+        {
+          "key": "train_loss",
+          "value": 5.371606826782227,
+          "timestamp": 1796375310283,
+          "step": 30
+        },
+        {
+          "key": "step_time_s",
+          "value": 0.4731,
+          "timestamp": 1796375311591,
+          "step": 30
+        },
+        {
+          "key": "train_tokens_per_second",
+          "value": 160.7,
+          "timestamp": 1796375312761,
+          "step": 30
+        },
+        {
+          "key": "train_rss_mb",
+          "value": 1065.9,
+          "timestamp": 1796375314038,
+          "step": 30
+        },
+        {
+          "key": "train_loss_first",
+          "value": 5.963987350463867,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "train_loss_last",
+          "value": 5.371606826782227,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "train_total_seconds",
+          "value": 14.09,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "train_peak_rss_mb",
+          "value": 1074.5,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "ppl_before",
+          "value": 567.14,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "ppl_after",
+          "value": 386.8,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "ppl_orig_before",
+          "value": 896.459,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "ppl_orig_after",
+          "value": 847.567,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "gate_adaptation_ok",
+          "value": 1.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "gate_forgetting_ok",
+          "value": 1.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "ppl_incumbent_new",
+          "value": 567.14,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "ppl_incumbent_orig",
+          "value": 896.459,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "gate_incumbent_adaptation_ok",
+          "value": 1.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "gate_incumbent_forgetting_ok",
+          "value": 1.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "task_base_passed",
+          "value": 10.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "task_candidate_passed",
+          "value": 10.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "task_total",
+          "value": 12.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "gate_task_ok",
+          "value": 1.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        },
+        {
+          "key": "gate_passed",
+          "value": 1.0,
+          "timestamp": 1796375314074,
+          "step": 0
+        }
+      ],
+      "params": [
+        {
+          "key": "base_model",
+          "value": "/app/models/smollm2-135m-instruct"
+        },
+        {
+          "key": "method",
+          "value": "lora"
+        },
+        {
+          "key": "lora_r",
+          "value": "8"
+        },
+        {
+          "key": "lora_alpha",
+          "value": "16"
+        },
+        {
+          "key": "steps",
+          "value": "30"
+        },
+        {
+          "key": "lr",
+          "value": "0.0001"
+        },
+        {
+          "key": "max_len",
+          "value": "128"
+        },
+        {
+          "key": "batch_lines",
+          "value": "4"
+        },
+        {
+          "key": "corpus_lines",
+          "value": "96"
+        },
+        {
+          "key": "eval_holdout_lines",
+          "value": "32"
+        },
+        {
+          "key": "orig_eval_lines",
+          "value": "40"
+        },
+        {
+          "key": "forget_tolerance",
+          "value": "1.2"
+        },
+        {
+          "key": "device",
+          "value": "cpu"
+        },
+        {
+          "key": "trigger",
+          "value": "{\"source\": \"synthetic-demo\", \"reason\": \"workflow-validation\"}"
+        },
+        {
+          "key": "model_path",
+          "value": "/app/models/smollm2-135m-instruct-v2"
+        }
+      ],
+      "tags": [
+        {
+          "key": "mlflow.user",
+          "value": "root"
+        },
+        {
+          "key": "mlflow.source.name",
+          "value": "app/retrain_worker.py"
+        },
+        {
+          "key": "mlflow.source.type",
+          "value": "LOCAL"
+        },
+        {
+          "key": "mlflow.runName",
+          "value": "retrain-smollm2-135m-instruct-v2"
+        }
+      ]
+    },
+    "inputs": {},
+    "outputs": {}
+  }
+}
