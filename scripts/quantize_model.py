@@ -28,6 +28,7 @@ DST = os.environ.get(
     "LLMOPS_QUANT_DST",
     os.path.join(ROOT, "models", "qwen2.5-1.5b-instruct-w8a8"))
 SCHEME = os.environ.get("LLMOPS_QUANT_SCHEME", "W8A8")
+CORPUS = os.environ.get("LLMOPS_QUANT_CORPUS", os.path.join(ROOT, "data", "corpus.txt"))
 NUM_SAMPLES = 64
 MAX_LEN = 256
 
@@ -43,9 +44,10 @@ def main() -> int:
     model = AutoModelForCausalLM.from_pretrained(
         SRC, torch_dtype=torch.bfloat16)
 
-    with open(os.path.join(ROOT, "data", "corpus.txt"),
-              encoding="utf-8") as fh:
+    with open(CORPUS, encoding="utf-8") as fh:
         lines = [ln.strip() for ln in fh if len(ln.strip()) > 40]
+    if not lines:
+        raise ValueError(f"No calibration lines longer than 40 characters in {CORPUS}")
     samples = (lines * ((NUM_SAMPLES // max(1, len(lines))) + 1))[:NUM_SAMPLES]
     ds = Dataset.from_dict({"text": samples})
 

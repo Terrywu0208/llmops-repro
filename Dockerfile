@@ -9,7 +9,7 @@
 # The image carries only the Python services (gateway, consumer, retrain
 # worker, autoscaler). Kafka, MLflow's store, Prometheus, Grafana and
 # Jaeger are separate compose services using their official images.
-FROM python:3.12-slim-bookworm
+FROM ubuntu:24.04
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -18,23 +18,27 @@ ENV PYTHONUNBUFFERED=1 \
 # gcc is needed only if llama-cpp-python ever falls back to an sdist
 # build; the wheel index below normally serves a prebuilt CPU wheel.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends gcc g++ curl \
+ && apt-get install -y --no-install-recommends gcc g++ curl libnuma1 python3 python3-dev python3-venv \
+ && python3 -m venv /opt/venv \
  && rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 
-# Same install order as scripts/bootstrap.sh: torch/vLLM from the
-# PyTorch CPU index, llama-cpp-python from the author's wheel index.
+# Same indexes as scripts/bootstrap.sh. vLLM's 0.33 CPU wheel requires
+# glibc 2.39, so Ubuntu 24.04 is used instead of Debian bookworm.
 COPY requirements.txt ./
 RUN pip install --upgrade pip \
  && pip install \
       --extra-index-url https://download.pytorch.org/whl/cpu \
+      --extra-index-url https://wheels.vllm.ai/0.33.0/cpu \
       --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu \
       -r requirements.txt
 
 COPY app/ ./app/
 COPY scripts/ ./scripts/
-COPY data/corpus.txt data/corpus_shifted.txt ./data/
+COPY data/eval_tasks.jsonl ./data/
 COPY infra/prometheus.yml ./infra/prometheus.yml
 COPY infra/grafana-provisioning/ ./infra/grafana-provisioning/
 

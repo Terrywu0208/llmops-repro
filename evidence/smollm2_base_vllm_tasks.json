@@ -1,0 +1,67 @@
+{
+  "label": "base",
+  "passed": 9,
+  "total": 12,
+  "tasks": [
+    {
+      "id": "capital-france",
+      "passed": true,
+      "output": "The capital of France is Paris."
+    },
+    {
+      "id": "capital-japan",
+      "passed": true,
+      "output": "The capital of Japan is Tokyo."
+    },
+    {
+      "id": "shakespeare",
+      "passed": true,
+      "output": "The play \"Romeo and Juliet\" by William Shakespeare is written by William Shakespeare."
+    },
+    {
+      "id": "arithmetic",
+      "passed": true,
+      "output": "17 + 25 = 42"
+    },
+    {
+      "id": "translate-spanish",
+      "passed": false,
+      "output": "'Good morning' in Spanish is 'Hola'"
+    },
+    {
+      "id": "photosynthesis-gas",
+      "passed": true,
+      "output": "Plants absorb the gas carbon dioxide from the air through a process called photosynthesis. This process involves the conversion of carbon dioxide into glucose and oxygen. The process is called"
+    },
+    {
+      "id": "gold-symbol",
+      "passed": true,
+      "output": "The chemical symbol for gold is Au."
+    },
+    {
+      "id": "primary-color",
+      "passed": false,
+      "output": "The primary color is usually white."
+    },
+    {
+      "id": "json-capital",
+      "passed": true,
+      "output": "{\n  \"city\": \"Berlin\",\n  \"country\": \"Germany\"\n}"
+    },
+    {
+      "id": "json-person",
+      "passed": true,
+      "output": "{\"age\": 30, \"city\": \"Paris\"}"
+    },
+    {
+      "id": "count-seasons",
+      "passed": false,
+      "output": "Here are the four seasons:\n\nSpring (March to May):\n- Flowers bloom\n- Trees grow\n- Birds start singing\n- People wake up\n\nSummer (June to August):\n- Sun shines brightly\n- People enjoy outdoor activities\n- Summer is hot and humid\n\nAutumn (September"
+    },
+    {
+      "id": "count-numbers",
+      "passed": true,
+      "output": "1. 1\n2. 2\n3. 3\n4. 4\n5. 5"
+    }
+  ]
+}

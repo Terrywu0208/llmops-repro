@@ -43,7 +43,7 @@ SCORE_PATH = DATA_DIR / "drift_score.json"
 
 FEATURES = ["prompt_len", "output_len", "latency_ms", "cpu_pct"]
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "[::1]:19092")
-RETRAIN_TOPIC = "retraining.triggers"
+RETRAIN_TOPIC = os.environ.get("LLMOPS_RETRAIN_TOPIC", "retraining.triggers")
 MIN_ROWS = 10  # need at least this many rows to split ref/current
 
 

@@ -1,0 +1,9 @@
+.git
+.venv*
+models
+logs
+tmp
+__pycache__
+*.pyc
+data/*.db*
+data/mlflow-artifacts

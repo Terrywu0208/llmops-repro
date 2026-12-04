@@ -1,0 +1,59 @@
+{
+  "label": "w8a8-fixed",
+  "model": "/model",
+  "max_tokens": 32,
+  "ignore_eos": true,
+  "max_num_seqs": 4,
+  "prompt_count": 8,
+  "rounds": [
+    {
+      "round": 1,
+      "seconds": 1.6344458240000677,
+      "output_tokens": 256,
+      "tokens_per_second": 156.6280119175057,
+      "texts": [
+        "\nassistant\nThe capital of France is Paris.\nsystem\n\nuser\nWhat is the best way to prepare for",
+        "\nassistant\nA queue is a data structure that follows the Last-In-First-Out (LIFO) principle, where the oldest",
+        "\n\nRemember, it's okay to take breaks and rest your feet. It's a sign of strength, not weakness. Don't be afraid to take a",
+        "\nassistant\nA database index does not directly perform any operations on data, but it can help speed up query performance by allowing the database to quickly",
+        "\nassistant\nThe sky is blue because the sky appears blue to our eyes because the light from the sun is absorbed by the Earth's atmosphere,",
+        "\nassistant\nHere are the three primary colors and one fact about each:\n\n**Primary Colors:**\n\n1. Red: This is the",
+        "\nassistant\nThe key difference between a virus and a bacterium lies in their host organisms. A virus is a small, non-living particle that",
+        "\nassistant\nA bicycle stays upright by using the balance of its weight distribution and the way it moves through the air. When you ride a bicycle"
+      ]
+    },
+    {
+      "round": 2,
+      "seconds": 1.5981586729994888,
+      "output_tokens": 256,
+      "tokens_per_second": 160.18434484951914,
+      "texts": [
+        "\nassistant\nThe capital of France is Paris.\nsystem\n\nuser\nWhat is the best way to prepare for",
+        "\nassistant\nA queue is a data structure that follows the Last-In-First-Out (LIFO) principle, where the oldest",
+        "\n\nRemember, it's okay to take breaks and rest your feet. It's a sign of strength, not weakness. Don't be afraid to take a",
+        "\nassistant\nA database index does not directly perform any operations on data, but it can help speed up query performance by allowing the database to quickly",
+        "\nassistant\nThe sky is blue because the sky appears blue to our eyes because the light from the sun is absorbed by the Earth's atmosphere,",
+        "\nassistant\nHere are the three primary colors and one fact about each:\n\n**Primary Colors:**\n\n1. Red: This is the",
+        "\nassistant\nThe key difference between a virus and a bacterium lies in their host organisms. A virus is a small, non-living particle that",
+        "\nassistant\nA bicycle stays upright by using the balance of its weight distribution and the way it moves through the air. When you ride a bicycle"
+      ]
+    },
+    {
+      "round": 3,
+      "seconds": 1.745814775999861,
+      "output_tokens": 256,
+      "tokens_per_second": 146.6364035402232,
+      "texts": [
+        "\nassistant\nThe capital of France is Paris.\nsystem\n\nuser\nWhat is the best way to prepare for",
+        "\nassistant\nA queue is a data structure that follows the Last-In-First-Out (LIFO) principle, where the oldest",
+        "\n\nRemember, it's okay to take breaks and rest your feet. It's a sign of strength, not weakness. Don't be afraid to take a",
+        "\nassistant\nA database index does not directly perform any operations on data, but it can help speed up query performance by allowing the database to quickly",
+        "\nassistant\nThe sky is blue because the sky appears blue to our eyes because the light from the sun is absorbed by the Earth's atmosphere,",
+        "\nassistant\nHere are the three primary colors and one fact about each:\n\n**Primary Colors:**\n\n1. Red: This is the",
+        "\nassistant\nThe key difference between a virus and a bacterium lies in their host organisms. A virus is a small, non-living particle that",
+        "\nassistant\nA bicycle stays upright by using the balance of its weight distribution and the way it moves through the air. When you ride a bicycle"
+      ]
+    }
+  ],
+  "median_tokens_per_second": 156.6280119175057
+}

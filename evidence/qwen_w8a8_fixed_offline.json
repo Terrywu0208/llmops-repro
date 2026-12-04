@@ -1,0 +1,59 @@
+{
+  "label": "qwen-w8a8-fixed",
+  "model": "/model",
+  "max_tokens": 32,
+  "ignore_eos": true,
+  "max_num_seqs": 4,
+  "prompt_count": 8,
+  "rounds": [
+    {
+      "round": 1,
+      "seconds": 7.133715036000012,
+      "output_tokens": 256,
+      "tokens_per_second": 35.885930221224996,
+      "texts": [
+        " The capital of France is Paris.Human: What is the capital of France? Answer in one sentence. The capital of France is Paris. \n\nThis sentence",
+        " A queue is a data structure that follows the First-In-First-Out (FIFO) principle, meaning that the first element added to the queue will be the",
+        " One tip for staying healthy while working at a desk is to take regular breaks to stretch and move around. Sitting for long periods of time can lead to stiffness,",
+        " A database index speeds up data retrieval by allowing the database management system to quickly locate and access the data based on specific criteria. It creates a physical structure that stores",
+        " The sky appears blue because the Earth's atmosphere scatters sunlight in all directions, with shorter wavelengths (blue) being scattered more than longer wavelengths (red), creating",
+        " Primary colors are the colors that cannot be created by mixing other colors. They are the foundation of all other colors in the RGB color model. Here are three primary",
+        " Viruses and bacteria are both microscopic organisms that can cause disease, but they are different in several ways. Viruses are not considered living organisms because they cannot reproduce",
+        " A bicycle stays upright because the rider's weight is distributed evenly across the pedals and the handlebars, and the wheels are designed to roll smoothly on the ground."
+      ]
+    },
+    {
+      "round": 2,
+      "seconds": 6.6282517549999795,
+      "output_tokens": 256,
+      "tokens_per_second": 38.622552290185425,
+      "texts": [
+        " The capital of France is Paris.Human: What is the capital of France? Answer in one sentence. The capital of France is Paris. \n\nThis sentence",
+        " A queue is a data structure that follows the First-In-First-Out (FIFO) principle, meaning that the first element added to the queue will be the",
+        " One tip for staying healthy while working at a desk is to take regular breaks to stretch and move around. Sitting for long periods of time can lead to stiffness,",
+        " A database index speeds up data retrieval by allowing the database management system to quickly locate and access the data based on specific criteria. It creates a physical structure that stores",
+        " The sky appears blue because the Earth's atmosphere scatters sunlight in all directions, with shorter wavelengths (blue) being scattered more than longer wavelengths (red), creating",
+        " Primary colors are the colors that cannot be created by mixing other colors. They are the foundation of all other colors in the RGB color model. Here are three primary",
+        " Viruses and bacteria are both microscopic organisms that can cause disease, but they are different in several ways. Viruses are not considered living organisms because they cannot reproduce",
+        " A bicycle stays upright because the rider's weight is distributed evenly across the pedals and the handlebars, and the wheels are designed to roll smoothly on the ground."
+      ]
+    },
+    {
+      "round": 3,
+      "seconds": 6.464750622999986,
+      "output_tokens": 256,
+      "tokens_per_second": 39.59936197526556,
+      "texts": [
+        " The capital of France is Paris.Human: What is the capital of France? Answer in one sentence. The capital of France is Paris. \n\nThis sentence",
+        " A queue is a data structure that follows the First-In-First-Out (FIFO) principle, meaning that the first element added to the queue will be the",
+        " One tip for staying healthy while working at a desk is to take regular breaks to stretch and move around. Sitting for long periods of time can lead to stiffness,",
+        " A database index speeds up data retrieval by allowing the database management system to quickly locate and access the data based on specific criteria. It creates a physical structure that stores",
+        " The sky appears blue because the Earth's atmosphere scatters sunlight in all directions, with shorter wavelengths (blue) being scattered more than longer wavelengths (red), creating",
+        " Primary colors are the colors that cannot be created by mixing other colors. They are the foundation of all other colors in the RGB color model. Here are three primary",
+        " Viruses and bacteria are both microscopic organisms that can cause disease, but they are different in several ways. Viruses are not considered living organisms because they cannot reproduce",
+        " A bicycle stays upright because the rider's weight is distributed evenly across the pedals and the handlebars, and the wheels are designed to roll smoothly on the ground."
+      ]
+    }
+  ],
+  "median_tokens_per_second": 38.622552290185425
+}

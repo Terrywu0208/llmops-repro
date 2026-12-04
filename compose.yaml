@@ -16,18 +16,25 @@ name: llmops-repro
 
 x-app-env: &app-env
   KAFKA_BOOTSTRAP: kafka:9092
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
   MLFLOW_TRACKING_URI: http://mlflow:5000
-  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
-  LLMOPS_DTYPE: bfloat16
-  LLMOPS_PREFIX_CACHING: "1"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  CONSUMER_STREAM_URL: http://consumer:8003/stream
+  CONSUMER_STREAM_HOST: 0.0.0.0
+  LLMOPS_CACHE_SIZE: ${LLMOPS_CACHE_SIZE:-128}
+  LLMOPS_RAY_IPV6: "0"
+  LLMOPS_RAY_OBJECT_STORE_MB: "256"
+  LLMOPS_DTYPE: ${LLMOPS_DTYPE:-float32}
+  LLMOPS_PREFIX_CACHING: ${LLMOPS_PREFIX_CACHING:-1}
+  LLMOPS_SPECULATIVE: ${LLMOPS_SPECULATIVE:-}
   LLMOPS_KV_MB: "128"
   LLMOPS_MAX_NUM_SEQS: "4"
   LLMOPS_MAX_NUM_BATCHED_TOKENS: "512"
-  LLMOPS_MAX_MODEL_LEN: "2048"
+  LLMOPS_MAX_MODEL_LEN: "512"
   LLMOPS_EXECUTOR_BACKEND: uni
   LLMOPS_ENGINE_MODE: inproc
-  OMP_NUM_THREADS: "2"
-  MKL_NUM_THREADS: "2"
+  OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
+  MKL_NUM_THREADS: ${MKL_NUM_THREADS:-2}
 
 services:
   kafka:
@@ -41,18 +48,30 @@ services:
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
     ports:
       - "19092:9092"
     volumes:
-      - kafka-data:/tmp/kraft-combined-logs
+      - kafka-data-v2:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 20s
 
   mlflow:
+    image: llmops-repro-local
     build: .
     command: >
       python -m mlflow server
       --backend-store-uri sqlite:////app/data/mlflow.db
       --default-artifact-root /app/data/mlflow-artifacts
-      --host 0.0.0.0 --port 5000
+      --host 0.0.0.0 --port 5000 --workers 1
+      --allowed-hosts mlflow:5000,localhost:5000,127.0.0.1:5000
     environment:
       MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
       MLFLOW_SERVER_JOB_ENABLE_PERIODIC_TASKS: "false"
@@ -62,7 +81,9 @@ services:
       - ./data:/app/data
 
   consumer:
+    image: llmops-repro-local
     build: .
+    shm_size: 512m
     # The Ray head is a small custom Node-API process the consumer
     # expects on 127.0.0.1:26379, so it runs inside this same container
     # (a plain Linux container does not need the sandbox's IPv6 shim:
@@ -73,45 +94,76 @@ services:
     environment:
       <<: *app-env
     volumes:
+      - ./app:/app/app:ro
+      - ./scripts:/app/scripts:ro
       - ./models:/app/models:ro
       - ./data:/app/data
+      - ./evidence:/app/evidence
     ports:
       - "8002:8002"
       - "8003:8003"
     depends_on:
-      - kafka
-      - mlflow
+      kafka:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
 
   gateway:
+    image: llmops-repro-local
     build: .
     environment:
       <<: *app-env
     volumes:
+      - ./app:/app/app:ro
+      - ./scripts:/app/scripts:ro
       - ./data:/app/data
     ports:
       - "8000:8000"
       - "8001:8001"
     depends_on:
-      - kafka
-      - consumer
+      kafka:
+        condition: service_healthy
+      consumer:
+        condition: service_started
 
   retrain-worker:
+    image: llmops-repro-local
     build: .
+    restart: on-failure
     command: python app/retrain_worker.py
     environment:
       <<: *app-env
-      LLMOPS_HF_BASE: /app/models/qwen2.5-1.5b-instruct
+      LLMOPS_HF_BASE: /app/models/smollm2-135m-instruct
+      LLMOPS_REQUIRE_EVAL_CORPORA: "1"
     volumes:
+      - ./app:/app/app:ro
+      - ./scripts:/app/scripts:ro
       - ./models:/app/models
       - ./data:/app/data
     depends_on:
-      - kafka
-      - mlflow
+      kafka:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+
+  autoscaler:
+    image: llmops-repro-local
+    build: .
+    command: python app/autoscaler.py
+    restart: on-failure
+    environment:
+      CONSUMER_METRICS_URL: http://consumer:8002/metrics
+    volumes:
+      - ./app:/app/app:ro
+      - ./data:/app/data
+    depends_on:
+      consumer:
+        condition: service_started
 
   prometheus:
     image: prom/prometheus:v3.1.0
     volumes:
-      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus-compose.yml:/etc/prometheus/prometheus.yml:ro
     ports:
       - "9090:9090"
 
@@ -122,6 +174,7 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
     volumes:
       - ./infra/grafana-provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana-datasources-compose.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
     ports:
       - "3000:3000"
     depends_on:
@@ -136,4 +189,4 @@ services:
       - "4317:4317"
 
 volumes:
-  kafka-data:
+  kafka-data-v2:

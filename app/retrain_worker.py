@@ -73,10 +73,10 @@ RELOAD_FLAG = DATA_DIR / "reload_model.flag"
 RETRAIN_LOG = LOGS_DIR / "retrain.log"
 
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "[::1]:19092")
-RETRAIN_TOPIC = "retraining.triggers"
-CONSUMER_GROUP = "retrain-worker"
+RETRAIN_TOPIC = os.environ.get("LLMOPS_RETRAIN_TOPIC", "retraining.triggers")
+CONSUMER_GROUP = os.environ.get("LLMOPS_RETRAIN_GROUP", "retrain-worker")
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
-MLFLOW_EXPERIMENT = "llmops-retraining"
+MLFLOW_EXPERIMENT = os.environ.get("LLMOPS_MLFLOW_EXPERIMENT", "llmops-retraining")
 
 TRAIN_STEPS = 30
 BATCH_LINES = 4
@@ -278,6 +278,13 @@ def run_training(trigger: dict | None = None) -> Path:
 
     Returns the candidate model dir (promoted or not — check the log /
     MLflow `gate_passed` metric for the decision)."""
+    if os.environ.get("LLMOPS_REQUIRE_EVAL_CORPORA", "0") == "1":
+        try:
+            from app.retrain_data import validate_retraining_corpora
+        except ImportError:
+            from retrain_data import validate_retraining_corpora
+        validate_retraining_corpora(ORIG_CORPUS, CORPUS_CANDIDATES[0], EVAL_HOLDOUT_LINES)
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 

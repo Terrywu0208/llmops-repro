@@ -1,0 +1,59 @@
+{
+  "label": "base-fixed-repeat",
+  "model": "/model",
+  "max_tokens": 32,
+  "ignore_eos": true,
+  "max_num_seqs": 4,
+  "prompt_count": 8,
+  "rounds": [
+    {
+      "round": 1,
+      "seconds": 2.5485277970001334,
+      "output_tokens": 256,
+      "tokens_per_second": 100.45015020096585,
+      "texts": [
+        "\nassistant\nThe capital of France is Paris.\nsystem\n\nuser\nI am writing a story about a young",
+        "\nassistant\nA queue is a data structure that follows the First-In-First-Out (FIFO) principle, where the first",
+        "\n\n**Step 1: Maintain a Healthy Lifestyle**\n\n* Regular exercise: Aim for at least 150 minutes of moderate-intensity aerobic",
+        "\nassistant\nA database index is a data structure that allows fast lookup and retrieval of data by its primary key or index value. It stores data",
+        "\nassistant\nThe sky is blue because the sun's rays, which are the primary source of light, are scattered by the large molecules of air",
+        "\nassistant\nHere's a concise explanation of the three primary colors and one fact about each:\n\n**Color 1: Red**\n",
+        "\nassistant\nA virus and a bacterium are both microorganisms that can cause disease, but they have distinct differences in their structure, function, and behavior",
+        "\nassistant\nA bicycle stays upright by using the bicycle's frame and frame joints to distribute the weight evenly and prevent the front wheel from tipping over"
+      ]
+    },
+    {
+      "round": 2,
+      "seconds": 2.68585376899955,
+      "output_tokens": 256,
+      "tokens_per_second": 95.31419876792364,
+      "texts": [
+        "\nassistant\nThe capital of France is Paris.\nsystem\n\nuser\nI am writing a story about a young",
+        "\nassistant\nA queue is a data structure that follows the First-In-First-Out (FIFO) principle, where the first",
+        "\n\n**Step 1: Maintain a Healthy Lifestyle**\n\n* Regular exercise: Aim for at least 150 minutes of moderate-intensity aerobic",
+        "\nassistant\nA database index is a data structure that allows fast lookup and retrieval of data by its primary key or index value. It stores data",
+        "\nassistant\nThe sky is blue because the sun's rays, which are the primary source of light, are scattered by the large molecules of air",
+        "\nassistant\nHere's a concise explanation of the three primary colors and one fact about each:\n\n**Color 1: Red**\n",
+        "\nassistant\nA virus and a bacterium are both microorganisms that can cause disease, but they have distinct differences in their structure, function, and behavior",
+        "\nassistant\nA bicycle stays upright by using the bicycle's frame and frame joints to distribute the weight evenly and prevent the front wheel from tipping over"
+      ]
+    },
+    {
+      "round": 3,
+      "seconds": 2.6831408639991423,
+      "output_tokens": 256,
+      "tokens_per_second": 95.41057028904534,
+      "texts": [
+        "\nassistant\nThe capital of France is Paris.\nsystem\n\nuser\nI am writing a story about a young",
+        "\nassistant\nA queue is a data structure that follows the First-In-First-Out (FIFO) principle, where the first",
+        "\n\n**Step 1: Maintain a Healthy Lifestyle**\n\n* Regular exercise: Aim for at least 150 minutes of moderate-intensity aerobic",
+        "\nassistant\nA database index is a data structure that allows fast lookup and retrieval of data by its primary key or index value. It stores data",
+        "\nassistant\nThe sky is blue because the sun's rays, which are the primary source of light, are scattered by the large molecules of air",
+        "\nassistant\nHere's a concise explanation of the three primary colors and one fact about each:\n\n**Color 1: Red**\n",
+        "\nassistant\nA virus and a bacterium are both microorganisms that can cause disease, but they have distinct differences in their structure, function, and behavior",
+        "\nassistant\nA bicycle stays upright by using the bicycle's frame and frame joints to distribute the weight evenly and prevent the front wheel from tipping over"
+      ]
+    }
+  ],
+  "median_tokens_per_second": 95.41057028904534
+}

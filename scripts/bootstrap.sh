@@ -43,6 +43,7 @@ step() { echo; echo "=== $* ==="; }
 skip() { echo "[skip] $*"; }
 
 CPU_INDEX="https://download.pytorch.org/whl/cpu"
+VLLM_CPU_INDEX="https://wheels.vllm.ai/0.33.0/cpu"
 LLAMA_INDEX="https://abetlen.github.io/llama-cpp-python/whl/cpu"
 
 # ---------------------------------------------------------------- preflight
@@ -76,6 +77,7 @@ else
   .venv/bin/pip install --upgrade pip
   .venv/bin/pip install \
     --extra-index-url "$CPU_INDEX" \
+    --extra-index-url "$VLLM_CPU_INDEX" \
     --extra-index-url "$LLAMA_INDEX" \
     -r requirements.txt
   .venv/bin/python -c "import torch, vllm, ray; print('[ok] serving imports:', torch.__version__, vllm.__version__, ray.__version__)"

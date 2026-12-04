@@ -18,6 +18,8 @@ Usage:
                                 [--out evidence/benchmark_results.json]
 
 Writes the JSON report and prints a markdown table.
+Disable the gateway's exact-match response cache (LLMOPS_CACHE_SIZE=0)
+for inference measurements; cached responses invalidate the benchmark.
 """
 from __future__ import annotations
 
@@ -71,7 +73,12 @@ def run_one(client: httpx.Client, base: str, prompt: str, timeout: float) -> dic
     try:
         resp = client.post(f"{base}/generate", json={"prompt": prompt}, timeout=30.0)
         resp.raise_for_status()
-        request_id = resp.json()["request_id"]
+        response = resp.json()
+        request_id = response["request_id"]
+        if response.get("cached", False):
+            return {"ok": False, "request_id": request_id,
+                    "latency_s": time.perf_counter() - started,
+                    "output": "", "error": "response_cache_hit"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "request_id": request_id,
                 "latency_s": time.perf_counter() - started,
@@ -131,20 +138,20 @@ def main() -> int:
     parser.add_argument("--url", default="http://localhost:8000")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--out", default="benchmark_results.json")
+    parser.add_argument("--tokenizer-dir", default=str(PROJECT_ROOT / "models" / "smollm2-135m-instruct"),
+                        help="tokenizer directory matching the served model")
     args = parser.parse_args()
 
-    tokenizer = None
     try:
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(
-            str(PROJECT_ROOT / "models" / "smollm2-135m-instruct")
-        )
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_dir)
     except Exception as exc:  # noqa: BLE001
-        print(f"tokenizer unavailable ({exc}); token counts will be 0")
+        print(f"tokenizer unavailable ({exc}); cannot measure output tokens", file=sys.stderr)
+        return 2
 
     def count_tokens(text: str) -> int:
-        if tokenizer is None or not text:
+        if not text:
             return 0
         return len(tokenizer(text)["input_ids"])
 
@@ -155,6 +162,9 @@ def main() -> int:
         for _ in range(args.warmup):
             warm = run_one(client, args.url, PROMPTS[0], args.timeout)
             print(f"warmup ok={warm['ok']} latency={warm['latency_s']:.1f}s")
+            if warm["error"] == "response_cache_hit":
+                print("response cache hit: set LLMOPS_CACHE_SIZE=0 on the gateway", file=sys.stderr)
+                return 2
         for level in [int(x) for x in args.levels.split(",") if x.strip()]:
             rounds = []
             all_ids: list[str] = []
@@ -166,6 +176,9 @@ def main() -> int:
                         lambda p: run_one(client, args.url, p, args.timeout),
                         prompts,
                     ))
+                if any(r["error"] == "response_cache_hit" for r in rows):
+                    print("response cache hit: set LLMOPS_CACHE_SIZE=0 on the gateway", file=sys.stderr)
+                    return 2
                 wall_s = time.perf_counter() - wall_started
                 ok_rows = [r for r in rows if r["ok"]]
                 all_ids.extend(r["request_id"] for r in ok_rows if r["request_id"])

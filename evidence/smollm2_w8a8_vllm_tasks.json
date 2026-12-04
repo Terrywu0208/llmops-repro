@@ -1,0 +1,67 @@
+{
+  "label": "w8a8",
+  "passed": 9,
+  "total": 12,
+  "tasks": [
+    {
+      "id": "capital-france",
+      "passed": true,
+      "output": "The capital of France is Paris. It is a city that has been a beacon of culture, art, and innovation for centuries, and it is home to many"
+    },
+    {
+      "id": "capital-japan",
+      "passed": true,
+      "output": "The capital of Japan is Tokyo."
+    },
+    {
+      "id": "shakespeare",
+      "passed": true,
+      "output": "The play \"Romeo and Juliet\" by William Shakespeare is written by William Shakespeare."
+    },
+    {
+      "id": "arithmetic",
+      "passed": true,
+      "output": "17 + 25 = 42"
+    },
+    {
+      "id": "translate-spanish",
+      "passed": false,
+      "output": "Hoy estas mejores."
+    },
+    {
+      "id": "photosynthesis-gas",
+      "passed": true,
+      "output": "Plants absorb carbon dioxide (CO2) and water vapor (H2O) from the air through a process called photosynthesis. This process involves the conversion of these"
+    },
+    {
+      "id": "gold-symbol",
+      "passed": true,
+      "output": "The chemical symbol for gold is Au."
+    },
+    {
+      "id": "primary-color",
+      "passed": false,
+      "output": "The primary color is usually white, but it can also be a neutral color like"
+    },
+    {
+      "id": "json-capital",
+      "passed": true,
+      "output": "Here is a JSON object that describes the capital of Germany:\n\n```json\n{\n  \"city\": \"Berlin\",\n  \"country\": \"Germany\"\n}\n```\n\nThis object has keys \"city\" and \"country\" and describes the capital of Germany."
+    },
+    {
+      "id": "json-person",
+      "passed": true,
+      "output": "{\"age\": 30, \"city\": \"Paris\"}"
+    },
+    {
+      "id": "count-seasons",
+      "passed": false,
+      "output": "Here are the four seasons:\n\nSpring:\n- Green\n- Blue\n- Yellow\n\nSummer:\n- Red\n- Orange\n- Purple\n\nAutumn:\n- Blue\n- Purple\n- Red\n\nWinter:\n- White\n- Gray\n- Black\n\nIn this list"
+    },
+    {
+      "id": "count-numbers",
+      "passed": true,
+      "output": "1, 2, 3, 4, 5"
+    }
+  ]
+}

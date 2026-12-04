@@ -1387,7 +1387,7 @@ class InferenceService:
                     bootstrap_servers=KAFKA_BOOTSTRAP,
                     group_id=CONSUMER_GROUP,
                     value_deserializer=lambda b: json.loads(b.decode("utf-8")),
-                    auto_offset_reset="latest",
+                    auto_offset_reset="earliest",
                     enable_auto_commit=False,
                 )
             except Exception as exc:  # noqa: BLE001 - retry until deadline
@@ -2148,7 +2148,7 @@ class InferenceService:
 
             return StreamingResponse(event_source(), media_type="text/event-stream")
 
-        config = uvicorn.Config(stream_app, host="127.0.0.1", port=STREAM_PORT,
+        config = uvicorn.Config(stream_app, host=os.environ.get("CONSUMER_STREAM_HOST", "127.0.0.1"), port=STREAM_PORT,
                                 log_level="warning")
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, name="stream-server", daemon=True)
@@ -2261,7 +2261,8 @@ class InferenceService:
         try:
             import ray._private.services as _ray_services
 
-            _ray_services.get_node_ip_address = lambda address=None: "::1"
+            ray_ip = "::1" if os.environ.get("LLMOPS_RAY_IPV6", "1") == "1" else "127.0.0.1"
+            _ray_services.get_node_ip_address = lambda address=None: ray_ip
         except Exception:
             pass
         ray.init(address=os.environ.get("RAY_ADDRESS", "127.0.0.1:26379"),

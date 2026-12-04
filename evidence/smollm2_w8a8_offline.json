@@ -1,0 +1,58 @@
+{
+  "label": "w8a8",
+  "model": "/model",
+  "max_tokens": 32,
+  "max_num_seqs": 4,
+  "prompt_count": 8,
+  "rounds": [
+    {
+      "round": 1,
+      "seconds": 0.7131767509999918,
+      "output_tokens": 39,
+      "tokens_per_second": 54.68490096643721,
+      "texts": [
+        "",
+        "",
+        "\n\nRemember, it's okay to take breaks and rest your feet. It's a sign of strength, not weakness. Don't be afraid to take a",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "round": 2,
+      "seconds": 0.7110634230002688,
+      "output_tokens": 39,
+      "tokens_per_second": 54.84742814563991,
+      "texts": [
+        "",
+        "",
+        "\n\nRemember, it's okay to take breaks and rest your feet. It's a sign of strength, not weakness. Don't be afraid to take a",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "round": 3,
+      "seconds": 0.690532962999896,
+      "output_tokens": 39,
+      "tokens_per_second": 56.47811486155785,
+      "texts": [
+        "",
+        "",
+        "\n\nRemember, it's okay to take breaks and rest your feet. It's a sign of strength, not weakness. Don't be afraid to take a",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ]
+    }
+  ],
+  "median_tokens_per_second": 54.84742814563991
+}

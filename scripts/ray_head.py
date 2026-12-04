@@ -40,6 +40,8 @@ params = RayParams(
     dashboard_port=8265,
     num_cpus=4,
     include_dashboard=False,  # dashboard extras not installed; not needed
+    object_store_memory=(int(os.environ["LLMOPS_RAY_OBJECT_STORE_MB"]) * 1024 * 1024
+                         if os.environ.get("LLMOPS_RAY_OBJECT_STORE_MB") else None),
 )
 # In Ray 2.60, Node.__init__ starts all node processes itself.
 node = Node(params, head=True, shutdown_at_exit=False, spawn_reaper=True)

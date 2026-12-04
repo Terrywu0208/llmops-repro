@@ -1,0 +1,58 @@
+{
+  "label": "base",
+  "model": "/model",
+  "max_tokens": 32,
+  "max_num_seqs": 4,
+  "prompt_count": 8,
+  "rounds": [
+    {
+      "round": 1,
+      "seconds": 1.141673186000844,
+      "output_tokens": 39,
+      "tokens_per_second": 34.160388873292824,
+      "texts": [
+        "",
+        "",
+        "\n\n**Step 1: Maintain a Healthy Lifestyle**\n\n* Regular exercise: Aim for at least 150 minutes of moderate-intensity aerobic",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "round": 2,
+      "seconds": 1.1628621230001954,
+      "output_tokens": 39,
+      "tokens_per_second": 33.53793990587605,
+      "texts": [
+        "",
+        "",
+        "\n\n**Step 1: Maintain a Healthy Lifestyle**\n\n* Regular exercise: Aim for at least 150 minutes of moderate-intensity aerobic",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "round": 3,
+      "seconds": 1.1917372570005682,
+      "output_tokens": 39,
+      "tokens_per_second": 32.72533418830708,
+      "texts": [
+        "",
+        "",
+        "\n\n**Step 1: Maintain a Healthy Lifestyle**\n\n* Regular exercise: Aim for at least 150 minutes of moderate-intensity aerobic",
+        "",
+        "",
+        "",
+        "",
+        ""
+      ]
+    }
+  ],
+  "median_tokens_per_second": 33.53793990587605
+}

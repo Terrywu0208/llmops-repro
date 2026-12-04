@@ -24,7 +24,7 @@ all of it package and model downloads.
 
 | Step | Output | Why it exists |
 |---|---|---|
-| Serving venv | `.venv/` from `requirements.txt` | The app stack. torch/vLLM come from the PyTorch **CPU** wheel index; llama-cpp-python from the author's prebuilt wheel index (the PyPI sdist compiles for >10 min). `requirements-lock.txt` is the pip-freeze of the exact verified environment. |
+| Serving venv | `.venv/` from `requirements.txt` | The app stack. Torch comes from the PyTorch CPU wheel index; vLLM 0.33.0+cpu comes from `https://wheels.vllm.ai/0.33.0/cpu` and requires glibc 2.39; llama-cpp-python comes from the author's prebuilt wheel index. `requirements-lock.txt` records the original environment. |
 | Quant venv | `.venv-quant/` from `requirements-quant.txt` | llmcompressor **upgrades torch/transformers in whatever env it is installed into** — it broke the serving venv once during issue #19. The quantization toolchain therefore lives in its own venv and only its output artifacts reach the serving stack. |
 | Infra binaries | `infra/jre`, `infra/kafka38`, `infra/grafana`, `infra/prometheus`, `infra/jaeger` | Pinned vendor tarballs (Temurin JRE 17, Kafka 3.8.1, Grafana 11.4.0, Prometheus 3.1.0, Jaeger 1.65.0), fetched with resumable `curl -C -`. |
 | IPv6 shim | `infra/ipv6_shim.so` from `infra/ipv6_shim.c` | This sandbox mangles IPv4 TCP streams (gRPC handshakes never complete). Ray/gRPC and the JVM stack run over native IPv6 loopback `[::1]` via this LD_PRELOAD shim. On a normal host it is built but harmless. |
@@ -56,13 +56,102 @@ curl -s localhost:8000/result/<request_id>
 
 ## Docker path (hosts with a Docker daemon)
 
-`Dockerfile` + `compose.yaml` mirror the same topology with official
-images for Kafka/Prometheus/Grafana/Jaeger and the app image for the
-Python services: `docker compose up -d`. Models are mounted from
-`./models`, so run `bootstrap.sh --skip-quant-venv` first (or reuse an
-existing models directory). This sandbox has no Docker daemon, so the
-compose path is delivered statically validated; the native path above
-is the one exercised end-to-end (including for this rebuild package).
+The Compose configuration uses Ubuntu 24.04 for the vLLM CPU wheel
+(glibc 2.39), and defaults to SmolLM2 in float32 for AVX2-capable x86
+machines. On this Windows/WSL2 installation, start the already-built
+image from the repository directory with:
+
+```bash
+docker compose up -d --no-build
+docker compose ps
+curl -s http://localhost:8000/health
+```
+
+The existing setup includes an autoscaler and the `llmops-smollm2`
+MLflow registry entry. On a fresh installation, register the checkpoint
+after the services start with:
+
+```bash
+docker compose exec -T consumer python scripts/register_smollm2.py
+```
+
+The drift job is a separate, on-demand job (`python app/drift.py`); it is
+not scheduled by Compose. When it detects drift it publishes a retraining
+trigger, so provide and validate the training data before running it with
+the live broker.
+
+For a fresh machine, build the image, download the public model, and set
+the model pointer before starting (the model download may be large):
+
+```bash
+docker compose build
+mkdir -p models data
+docker run --rm -v "$PWD/models:/app/models" \
+  -e LLMOPS_HF_REPO=HuggingFaceTB/SmolLM2-135M-Instruct \
+  -e LLMOPS_MODEL_DIR=/app/models/smollm2-135m-instruct \
+  --entrypoint python llmops-repro-local scripts/download_model.py
+printf '/app/models/smollm2-135m-instruct\n' > data/active_model.txt
+docker compose up -d --no-build
+```
+
+The model pointer above is a container path; native launches need their
+own path. The repository does not contain `data/corpus.txt` or
+`data/corpus_shifted.txt`. The retraining worker has demonstration
+fallback text, but without the original corpus its original-domain
+forgetting check cannot reproduce the recorded experiment. Compose
+therefore requires both corpora, with at least 33 shifted lines and no
+overlap between training and either held-out set, before retraining can run.
+
+For inference benchmarks, disable the exact-match response cache before
+running the benchmark, and restore the default gateway afterwards:
+
+```bash
+LLMOPS_CACHE_SIZE=0 docker compose up -d --no-build --no-deps gateway
+docker compose exec -T consumer python scripts/benchmark.py \
+  --url http://gateway:8000 --levels 1,4 --n 8 --rounds 3 \
+  --out my_benchmark.json
+docker compose up -d --no-build --no-deps gateway
+```
+
+Results are saved to the host `evidence/` directory. The benchmark exits
+if it encounters a cached response. See `evidence/local_cpu_thread_comparison.md`
+for one measured comparison and its limitations.
+When benchmarking another model, pass `--tokenizer-dir` with that model's
+tokenizer directory; the default is SmolLM2.
+
+On the current WSL installation, the isolated quantization environment is
+`/home/llmops-quant-venv`. For example, after creating the synthetic demo
+corpora in an isolated directory, quantize the small checkpoint with:
+
+```bash
+LLMOPS_QUANT_SRC="$PWD/models/smollm2-135m-instruct" \
+LLMOPS_QUANT_DST="$PWD/models/smollm2-135m-instruct-w8a8-synthetic-demo" \
+LLMOPS_QUANT_CORPUS="$PWD/tmp/retrain-demo/data/corpus.txt" \
+  /home/llmops-quant-venv/bin/python scripts/quantize_model.py
+```
+
+The W8A8 recipe tested here selected llmcompressor's data-free pipeline;
+supplying a corpus does not imply it was used for calibration. See
+`evidence/synthetic_quantization_demo.md` for measured size, offline
+throughput, and task-score limitations.
+
+Qwen 2.5 1.5B and its W8A8 artifact are installed on this machine as well;
+the isolated and end-to-end smoke checks are documented in
+`evidence/qwen_local_reproduction.md`. SmolLM2 remains the default model.
+To switch the running consumer to Qwen, and later switch it back:
+
+```bash
+printf '/app/models/qwen2.5-1.5b-instruct-w8a8\n' > data/active_model.txt
+touch data/reload_model.flag
+# Wait for "model reloaded" in: docker compose logs -f consumer
+printf '/app/models/smollm2-135m-instruct\n' > data/active_model.txt
+touch data/reload_model.flag
+```
+
+The Qwen model-loading phase reported 4.12 GiB in the isolated smoke test;
+allow sufficient memory when switching, especially while the old engine
+is still running. For a Qwen benchmark, use its own tokenizer path with
+`--tokenizer-dir /app/models/qwen2.5-1.5b-instruct-w8a8`.
 
 ## Troubleshooting — the traps this package already knows about
 

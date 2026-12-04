@@ -13,6 +13,7 @@ instead of disguised.
 > Design spec (single source of truth): [`ARCHITECTURE.md`](ARCHITECTURE.md)
 > Measured evidence for every claim below: [`evidence/`](evidence/)
 > (`measured_summary*.md` per phase, raw JSON for every benchmark).
+> Current local CPU measurements and reproduction caveats: [`PERFORMANCE_REPORT.md`](PERFORMANCE_REPORT.md).
 
 ---
 
