@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pytest
-        run: pip install pytest
+        run: pip install pytest httpx
       - name: Run tests
         run: python -m pytest tests/ -q
       - name: Syntax-check the application modules
